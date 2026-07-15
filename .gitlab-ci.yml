@@ -87,6 +87,7 @@ test:
   stage: test
   script:
     - *install_cmake
+    - cargo clean
     - cargo test
 
 .install_rust_1604: &install_rust_1604 |
