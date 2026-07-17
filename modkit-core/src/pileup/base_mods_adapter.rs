@@ -25,6 +25,25 @@ pub(crate) struct ModState {
     pub mod_qual: u8,
 }
 
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct ModPosProbs<const SIZE: usize = 4> {
+    pub mod_position: usize,
+    pub primary_base: DnaBase,
+    pub inferred: bool,
+    pub mod_quals: [u8; SIZE],
+}
+
+impl<const SIZE: usize> ModPosProbs<SIZE> {
+    fn new(raw_base: u8, mod_position: usize, inferred: bool) -> Self {
+        Self {
+            mod_position,
+            primary_base: DnaBase::try_from(raw_base).unwrap(),
+            inferred,
+            mod_quals: [0u8; SIZE],
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct BaseModsAdapter<'a, const SIZE: usize = 16> {
     mm: &'a [u8],
@@ -212,11 +231,8 @@ impl<'a, const SIZE: usize> BaseModsAdapter<'a, SIZE> {
         self.next_modified_position([0f32; 4], &Vec::new())
     }
 
-    pub fn next_modified_position(
-        &mut self,
-        filter_thresholds: [f32; 4],
-        mod_thresholds: &[(ModCodeRepr, f32)],
-    ) -> MkResult<Option<ModState>> {
+    #[inline]
+    fn next_modified_position_inner(&mut self) -> (Option<usize>, bool) {
         let mut mod_pos = None;
         let mut pos = self.left_to_right_seq_pos;
         let mut done = false;
@@ -262,6 +278,46 @@ impl<'a, const SIZE: usize> BaseModsAdapter<'a, SIZE> {
             }
             pos += 1;
         }
+
+        (mod_pos, inferred)
+    }
+
+    pub fn next_modified_position_probs<const NMODS: usize>(
+        &mut self,
+    ) -> MkResult<Option<ModPosProbs<NMODS>>> {
+        let (mod_pos, inferred) = self.next_modified_position_inner();
+        if let Some(mod_pos) = mod_pos {
+            let base = if self.reverse {
+                base_complement(self.seq[mod_pos])
+            } else {
+                self.seq[mod_pos]
+            };
+            let mut mod_pos_probs =
+                ModPosProbs::<NMODS>::new(base, mod_pos, inferred);
+            let mut j = 0usize;
+            for i in 0..self.n_codes {
+                if self.canonical_bases[i] == base
+                    && self.mm_next[i].map(|x| x == 0).unwrap_or(false)
+                {
+                    let q = self.ml.get(self.ml_pos[i]).unwrap();
+                    mod_pos_probs.mod_quals[j] = q;
+                    j += 1;
+                }
+            }
+            self.move_forward(mod_pos, base);
+
+            Ok(Some(mod_pos_probs))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn next_modified_position(
+        &mut self,
+        filter_thresholds: [f32; 4],
+        mod_thresholds: &[(ModCodeRepr, f32)],
+    ) -> MkResult<Option<ModState>> {
+        let (mod_pos, inferred) = self.next_modified_position_inner();
         let mod_state = if let Some(mod_pos) = mod_pos {
             let mut mod_qual = 0u8;
             let mut total_mod_qual = 0u8;
@@ -943,6 +999,34 @@ mod base_mods_adapter_tests {
             scanner.mod_codes,
             [METHYL_CYTOSINE, ModCodeRepr::ChEbi(76792)]
         )
+    }
+
+    #[test]
+    fn test_next_probs() {
+        let seq = "ATCATCATTCCTACCGCTATAGCCT";
+        let mm = "C+mh,2,0,1;";
+        let ml = vec![200, 10, 50, 170, 160, 20];
+        let record = make_record(mm, &ml, seq, None, false);
+        let mut scanner = BaseModsAdapter::<2>::new(&record).unwrap();
+        while let Some(probs) =
+            scanner.next_modified_position_probs::<2>().unwrap()
+        {
+            dbg!(probs);
+        }
+        // let probs = std::iter::from_fn(|| {
+        //     scanner.next_modified_position_probs::<2>().unwrap()
+        // })
+        // .find_map(
+        //     |mod_state| {
+        //         if !mod_state.inferred {
+        //             Some(mod_state)
+        //         } else {
+        //             None
+        //         }
+        //     },
+        // )
+        // .unwrap();
+        // dbg!(probs);
     }
 
     // TODO: Add tests for:
