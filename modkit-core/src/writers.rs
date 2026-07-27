@@ -1214,7 +1214,11 @@ fn format_feature_counts2(
     write!(buff, "{}{TAB}", chrom_name)?;
     write!(buff, "{pos}{TAB}{pp1}{TAB}")?;
     write!(buff, "{}{TAB}", feature_count.mod_code)?;
-    write!(buff, "{}{TAB}", feature_count.filtered_coverage)?;
+    if bedrmod_spec {
+        write!(buff, "{}{TAB}", feature_count.score)?;
+    } else {
+        write!(buff, "{}{TAB}", feature_count.filtered_coverage)?;
+    }
     write!(buff, "{}{TAB}", feature_count.raw_strand)?;
     write!(buff, "{pos}{TAB}{pp1}{TAB}")?;
     write!(buff, "255,0,0{TAB}")?;

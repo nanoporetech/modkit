@@ -13,12 +13,14 @@ pub(crate) mod base_mods_adapter;
 pub(crate) mod bedrmod;
 pub(crate) mod duplex;
 pub(super) mod pileup_processor;
+pub(super) mod small_counts;
 pub mod subcommand;
 
 #[derive(Debug, Copy, Clone, new)]
 pub struct PileupFeatureCounts2 {
     pub position: u32,
     pub raw_strand: char,
+    pub score: u16,
     pub filtered_coverage: u16,
     pub mod_code: ModCodeRepr,
     pub n_canonical: u16,
@@ -40,6 +42,7 @@ impl PileupFeatureCounts2 {
         assert_eq!(self.position, other.position, "{:?} =/= {:?}", self, other);
         assert_eq!(self.raw_strand, other.raw_strand);
         assert_eq!(self.mod_code, other.mod_code);
+        self.score = self.score.saturating_add(other.score);
         self.filtered_coverage =
             self.filtered_coverage.saturating_add(other.filtered_coverage);
         self.n_canonical = self.n_canonical.saturating_add(other.n_canonical);

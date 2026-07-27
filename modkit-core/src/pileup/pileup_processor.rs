@@ -1,6 +1,6 @@
 use std::{
     cmp::Ordering, collections::HashMap, marker::PhantomData, ops::Range,
-    path::PathBuf,
+    path::PathBuf, todo,
 };
 
 use anyhow::{anyhow, bail};
@@ -24,6 +24,7 @@ use crate::{
     motifs::motif_bed::MotifInfo,
     pileup::{
         base_mods_adapter::{BaseModsAdapter, ModState},
+        small_counts::{SmallCounts, SmallNumbersSlice, SmallValue},
         ModBasePileup2, PileupFeatureCounts2, PileupNumericOptions,
     },
     threshold_mod_caller::MultipleThresholdModCaller,
@@ -713,7 +714,7 @@ impl PileupWorker for GenericPileupWorker {
                             Some((qpos, rpos, Option::<&MotifInfo>::None, 0u8))
                         }
                         FocusPositions2::MaskedPositions { mask: _ } => {
-                            unreachable!()
+                            todo!("unreachable")
                         }
                     }
                 });
@@ -979,6 +980,7 @@ pub(super) struct DnaAllContext {}
 pub(super) struct DnaCytosineCombine {}
 pub(super) struct DnaCpGCombineStrands {}
 pub(super) struct Dynamic {}
+pub(super) struct DynamicModScore {}
 
 pub(super) const DNA_N_FEATURES: usize = 10usize;
 // G | T counts are offset 0
@@ -1065,8 +1067,7 @@ pub(super) trait ACountsMatrix<T, const STRANDS: usize, const CHECK_DEPTH: bool>
             debug_assert!(!mod_state.filtered);
             self.incr_modified_count(
                 rpos,
-                mod_state.primary_base,
-                mod_state.mod_code,
+                mod_state,
                 reverse,
                 haplotype,
                 combine_mods,
@@ -1075,7 +1076,7 @@ pub(super) trait ACountsMatrix<T, const STRANDS: usize, const CHECK_DEPTH: bool>
             debug_assert!(!mod_state.filtered);
             self.incr_canonical_count(
                 rpos,
-                mod_state.primary_base,
+                mod_state,
                 reference_base,
                 reverse,
                 haplotype,
@@ -1086,7 +1087,7 @@ pub(super) trait ACountsMatrix<T, const STRANDS: usize, const CHECK_DEPTH: bool>
     fn incr_canonical_count(
         &mut self,
         rpos: u32,
-        base: DnaBase,
+        mod_state: ModState,
         reference_base: DnaBase,
         reverse: bool,
         haplotype: u8,
@@ -1094,8 +1095,7 @@ pub(super) trait ACountsMatrix<T, const STRANDS: usize, const CHECK_DEPTH: bool>
     fn incr_modified_count(
         &mut self,
         rpos: u32,
-        canonical_base: DnaBase,
-        mod_code: ModCodeRepr,
+        mod_state: ModState,
         reverse: bool,
         haplotype: u8,
         combine_mods: bool,
@@ -1117,6 +1117,7 @@ pub(super) trait ACountsMatrix<T, const STRANDS: usize, const CHECK_DEPTH: bool>
     );
     fn stride(&self, dna_mod_option: DnaModOption) -> usize;
     fn strand_width(&self) -> usize;
+    fn inner(&self) -> &[u16];
     fn reached_max_depth(
         &self,
         rpos: u32,
@@ -1210,11 +1211,12 @@ impl ACountsMatrix<DnaAllContext, 2, false> for CountsMatrix {
     fn incr_canonical_count(
         &mut self,
         rpos: u32,
-        base: DnaBase,
+        mod_state: ModState,
         reference_base: DnaBase,
         reverse: bool,
         haplotype: u8,
     ) {
+        let base = mod_state.primary_base;
         if base != reference_base {
             return;
         }
@@ -1242,12 +1244,13 @@ impl ACountsMatrix<DnaAllContext, 2, false> for CountsMatrix {
     fn incr_modified_count(
         &mut self,
         rpos: u32,
-        base: DnaBase,
-        mod_code_repr: ModCodeRepr,
+        mod_state: ModState,
         reverse: bool,
         haplotype: u8,
         combine_mods: bool,
     ) {
+        let base = mod_state.primary_base;
+        let mod_code_repr = mod_state.mod_code;
         let offset = calc_offset::<DNA_N_FEATURES, 2>(
             rpos,
             self.strand_width,
@@ -1340,7 +1343,7 @@ impl ACountsMatrix<DnaAllContext, 2, false> for CountsMatrix {
         _reverse: bool,
         _haplotype: u8,
     ) -> bool {
-        unreachable!()
+        todo!("unreachable")
     }
 
     fn stride(&self, dna_mod_option: DnaModOption) -> usize {
@@ -1385,6 +1388,9 @@ impl ACountsMatrix<DnaAllContext, 2, false> for CountsMatrix {
         ))
         .flat_map(|(pos, neg)| [pos, neg])
         .collect()
+    }
+    fn inner(&self) -> &[u16] {
+        todo!()
     }
 }
 
@@ -1434,11 +1440,12 @@ impl ACountsMatrix<DnaCytosineCombine, 2, false> for CountsMatrix {
     fn incr_canonical_count(
         &mut self,
         rpos: u32,
-        base: DnaBase,
+        mod_state: ModState,
         _reference_base: DnaBase,
         reverse: bool,
         haplotype: u8,
     ) {
+        let base = mod_state.primary_base;
         let offset = calc_offset::<DNA_N_FEATURES_C_COMBINE, 2>(
             rpos,
             self.strand_width,
@@ -1459,12 +1466,13 @@ impl ACountsMatrix<DnaCytosineCombine, 2, false> for CountsMatrix {
     fn incr_modified_count(
         &mut self,
         rpos: u32,
-        canonical_base: DnaBase,
-        mod_code: ModCodeRepr,
+        mod_state: ModState,
         reverse: bool,
         haplotype: u8,
         _combine_mods: bool,
     ) {
+        let canonical_base = mod_state.primary_base;
+        let mod_code = mod_state.mod_code;
         let offset = calc_offset::<DNA_N_FEATURES_C_COMBINE, 2>(
             rpos,
             self.strand_width,
@@ -1565,6 +1573,10 @@ impl ACountsMatrix<DnaCytosineCombine, 2, false> for CountsMatrix {
             .flat_map(|(pos, neg)| [pos, neg])
             .collect()
     }
+
+    fn inner(&self) -> &[u16] {
+        todo!()
+    }
 }
 
 impl ACountsMatrix<DnaCpGCombineStrands, 1, false> for CountsMatrix {
@@ -1614,11 +1626,13 @@ impl ACountsMatrix<DnaCpGCombineStrands, 1, false> for CountsMatrix {
     fn incr_canonical_count(
         &mut self,
         rpos: u32,
-        base: DnaBase,
+        mod_state: ModState,
+        // base: DnaBase,
         _reference_base: DnaBase,
         reverse: bool,
         haplotype: u8,
     ) {
+        let base = mod_state.primary_base;
         let rpos = if reverse { rpos.saturating_sub(1) } else { rpos };
         let offset = calc_offset::<DNA_N_FEATURES, 1>(
             rpos,
@@ -1646,12 +1660,13 @@ impl ACountsMatrix<DnaCpGCombineStrands, 1, false> for CountsMatrix {
     fn incr_modified_count(
         &mut self,
         rpos: u32,
-        canonical_base: DnaBase,
-        mod_code: ModCodeRepr,
+        mod_state: ModState,
         reverse: bool,
         haplotype: u8,
         combine_mods: bool,
     ) {
+        let canonical_base = mod_state.primary_base;
+        let mod_code = mod_state.mod_code;
         let rpos = if reverse { rpos.saturating_sub(1) } else { rpos };
         let offset = calc_offset::<DNA_N_FEATURES, 1>(
             rpos,
@@ -1775,6 +1790,10 @@ impl ACountsMatrix<DnaCpGCombineStrands, 1, false> for CountsMatrix {
         )
         .collect()
     }
+
+    fn inner(&self) -> &[u16] {
+        todo!()
+    }
 }
 
 impl<const STRANDS: usize, const CHECK_DEPTH: bool>
@@ -1836,11 +1855,12 @@ impl<const STRANDS: usize, const CHECK_DEPTH: bool>
     fn incr_canonical_count(
         &mut self,
         rpos: u32,
-        base: DnaBase,
+        mod_state: ModState,
         reference_base: DnaBase,
         reverse: bool,
         haplotype: u8,
     ) {
+        let base = mod_state.primary_base;
         if base != reference_base {
             return;
         }
@@ -1867,12 +1887,13 @@ impl<const STRANDS: usize, const CHECK_DEPTH: bool>
     fn incr_modified_count(
         &mut self,
         rpos: u32,
-        canonical_base: DnaBase,
-        mod_code: ModCodeRepr,
+        mod_state: ModState,
         reverse: bool,
         haplotype: u8,
         combine_mods: bool,
     ) {
+        let canonical_base = mod_state.primary_base;
+        let mod_code = mod_state.mod_code;
         let rpos =
             if reverse { rpos.saturating_sub(self.motif_offset) } else { rpos };
         let offset = calc_offset_dyn::<STRANDS>(
@@ -1891,7 +1912,10 @@ impl<const STRANDS: usize, const CHECK_DEPTH: bool>
                 .map(|p| p + DYN_N_CONSTANT_COUNTS)
                 .unwrap_or(DYN_OTHER_MOD_A + canonical_base as usize)
         };
-        assert!(offset + mod_offset < self.inner.len(), "STRANDS {STRANDS}");
+        debug_assert!(
+            offset + mod_offset < self.inner.len(),
+            "STRANDS {STRANDS}"
+        );
         self.inner[offset + mod_offset] =
             self.inner[offset + mod_offset].saturating_add(1);
     }
@@ -1999,6 +2023,352 @@ impl<const STRANDS: usize, const CHECK_DEPTH: bool>
                 .collect()
         }
     }
+
+    fn inner(&self) -> &[u16] {
+        todo!()
+    }
+}
+
+pub(crate) struct ProbsMatrix<M> {
+    counts_matrix: M,
+    /// per position (total_evidence, per_class_evidence,
+    /// per_class_marginal_logprob)
+    probs: Vec<half::f16>,
+    num_reads: Vec<u16>,
+    n_mods_per_base: [usize; 4],
+    strand_width: usize,
+    mod_codes: Vec<(DnaBase, ModCodeRepr)>,
+    n_mods_per_position: SmallCounts,
+    max_codes_per_base: usize,
+}
+
+impl<M> ProbsMatrix<M> {
+    fn calc_strand_width(width: usize, max_codes_per_base: usize) -> usize {
+        let terms_per_position = max_codes_per_base + 1usize;
+        // per class evidence and marginal logprob and total evidence
+        (terms_per_position * 2 + 1) * width
+    }
+
+    fn index_for_code(mod_code: ModCodeRepr) -> usize {
+        match mod_code {
+            // A
+            crate::mod_base_code::SIX_METHYL_ADENINE => 1usize,
+            crate::mod_base_code::INOSINE => 2usize,
+            crate::mod_base_code::TWO_OME_ADENINE => 3usize,
+            // C
+            crate::mod_base_code::METHYL_CYTOSINE => 1usize,
+            crate::mod_base_code::TWO_OME_CYTOSINE => 2usize,
+            // U
+            crate::mod_base_code::PSEUDOURIDINE => 1usize,
+            crate::mod_base_code::TWO_OME_URACIL => 2usize,
+            // G
+            crate::mod_base_code::TWO_OME_GUANINE => 1usize,
+            _ => unreachable!(),
+        }
+    }
+
+    fn add_probs(&mut self, offset: usize, mod_state: ModState) {
+        let mod_count =
+            self.n_mods_per_position[offset].value().unwrap() as usize;
+        let mod_count = mod_count + 1; // for unmodified
+        assert!(mod_count > 0);
+        let prior = 1f32 / mod_count as f32;
+        let mut wc = 0usize;
+        let mut argmax_prob = f32::MIN;
+        let mut canonical_qual = 255u8;
+        let mut read_kl_term = 0f32;
+        for i in 0..mod_count {
+            let mod_code = mod_state.mod_codes[i];
+            let mod_qual = mod_state.mod_quals[i];
+            canonical_qual = canonical_qual.saturating_sub(mod_qual);
+            let p = qual_to_prob(mod_qual);
+            let ratio = (p / prior).max(1e-30f32);
+            let kl = p * ratio.log2();
+            read_kl_term += kl;
+            if p > argmax_prob {
+                wc = Self::index_for_code(mod_code);
+                argmax_prob = p;
+            }
+        }
+        let canonical_prob = qual_to_prob(canonical_qual);
+        if canonical_prob > argmax_prob {
+            wc = 0;
+            argmax_prob = canonical_prob;
+        }
+        let wc_one_minus_logprob =
+            (1f32 - argmax_prob).clamp(1e-30f32, 1f32).log10();
+        let wc_one_minux_logprob = half::f16::from_f32(wc_one_minus_logprob);
+        let read_kl_term = half::f16::from_f32(read_kl_term);
+        // update per class evidence
+        let idx_evidence = offset + wc + 1;
+        self.probs[idx_evidence] += read_kl_term;
+        // update per class marginal logprob
+        let idx_logprob = offset + mod_count + 1 + wc;
+        self.probs[idx_logprob] += wc_one_minux_logprob;
+        // total evidence, index is 0
+        self.probs[offset] += read_kl_term;
+    }
+
+    // fn calc_scores()
+
+    fn add_modscore<'a, I: Iterator<Item = PileupFeatureCounts2> + 'a>(
+        &self,
+        sl: &'a [half::f16],
+        feature_counts: SmallNumbersSlice<'a>,
+        num_reads: &'a [u16],
+        pfcs: I,
+    ) -> impl Iterator<Item = PileupFeatureCounts2> + 'a {
+        // let terms_per_position = self.max_codes_per_base + 1usize;
+        AddsModScores::new(sl, feature_counts, num_reads, pfcs)
+    }
+
+    fn set_feature_count(&mut self, offset: usize, reference_base: DnaBase) {
+        if self.n_mods_per_position[offset] == SmallValue::Unset {
+            assert!(self.n_mods_per_base[reference_base as usize] > 0);
+            self.n_mods_per_position
+                .set_number(
+                    offset,
+                    self.n_mods_per_base[reference_base as usize] as u8,
+                )
+                .unwrap();
+            assert!(self.n_mods_per_position[offset] != SmallValue::Unset);
+        }
+    }
+
+    fn incr_num_reads(&mut self, rpos: u32, reverse: bool) {
+        let offset = (rpos as usize) + (self.strand_width * reverse as usize);
+        self.num_reads[offset] = self.num_reads[offset].saturating_add(1);
+    }
+}
+
+impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
+    for ProbsMatrix<M>
+{
+    fn new(
+        width: usize,
+        _phased: bool,
+        mod_codes: Vec<(DnaBase, ModCodeRepr)>,
+        motif_offset: u32,
+        max_depth: u16,
+    ) -> Self {
+        assert!(!_phased);
+        let codes_per_base =
+            mod_codes.iter().fold(HashMap::new(), |mut agg, (base, _code)| {
+                agg.entry(*base)
+                    .and_modify(|x| *x = *x + 1usize)
+                    .or_insert(1usize);
+                agg
+            });
+        let n_classes = [
+            codes_per_base.get(&DnaBase::A).copied().unwrap_or(0usize),
+            codes_per_base.get(&DnaBase::C).copied().unwrap_or(0usize),
+            codes_per_base.get(&DnaBase::G).copied().unwrap_or(0usize),
+            codes_per_base.get(&DnaBase::T).copied().unwrap_or(0usize),
+        ];
+        for x in n_classes.iter() {
+            assert!(*x <= 4);
+        }
+        let max_codes_per_base =
+            n_classes.iter().max().copied().unwrap().saturating_add(1);
+        let counts_matrix =
+            M::new(width, false, mod_codes.clone(), motif_offset, max_depth);
+
+        // +1 for unmodified
+        // let terms_per_position = max_codes_per_base + 1usize;
+        // per class evidence and marginal logprob and total evidence
+        let strand_width = Self::calc_strand_width(max_codes_per_base, width);
+        // let strand_width = (terms_per_position * 2 + 1) * width;
+        let size = strand_width * 2; // two strands
+        let probs = vec![half::f16::ZERO; size];
+        let feature_counts = SmallCounts::with_len(width * 2); // 2 strands
+        let num_reads = vec![0u16; width * 2];
+
+        Self {
+            counts_matrix,
+            probs,
+            num_reads,
+            n_mods_per_base: n_classes,
+            strand_width,
+            mod_codes,
+            n_mods_per_position: feature_counts,
+            max_codes_per_base,
+        }
+    }
+
+    fn reset(&mut self, width: usize, _phased: bool) {
+        self.counts_matrix.reset(width, false);
+        self.probs.iter_mut().for_each(|x| *x = half::f16::ZERO);
+        let strand_width =
+            Self::calc_strand_width(width, self.max_codes_per_base);
+        let size = strand_width * 2;
+        self.strand_width = strand_width;
+        self.probs.resize(size, half::f16::ZERO);
+        self.n_mods_per_position.reset();
+    }
+
+    fn incr_delete(&mut self, rpos: u32, reverse: bool, haplotype: u8) {
+        self.counts_matrix.incr_delete(rpos, reverse, haplotype);
+    }
+
+    fn incr_canonical_count(
+        &mut self,
+        rpos: u32,
+        mod_state: ModState,
+        reference_base: DnaBase,
+        reverse: bool,
+        haplotype: u8,
+    ) {
+        let base = mod_state.primary_base;
+        if base != reference_base {
+            return;
+        }
+        self.counts_matrix.incr_canonical_count(
+            rpos,
+            mod_state,
+            reference_base,
+            reverse,
+            haplotype,
+        );
+        let offset = calc_offset_dyn::<2>(
+            rpos,
+            self.strand_width,
+            self.max_codes_per_base * 2 + 1,
+            reverse,
+            haplotype,
+        );
+        self.set_feature_count(offset, reference_base);
+        self.incr_num_reads(rpos, reverse);
+        self.add_probs(offset, mod_state);
+    }
+
+    fn incr_modified_count(
+        &mut self,
+        rpos: u32,
+        mod_state: ModState,
+        reverse: bool,
+        haplotype: u8,
+        combine_mods: bool,
+    ) {
+        self.counts_matrix.incr_modified_count(
+            rpos,
+            mod_state,
+            reverse,
+            haplotype,
+            combine_mods,
+        );
+        let offset = calc_offset_dyn::<2>(
+            rpos,
+            self.strand_width,
+            self.max_codes_per_base * 2 + 1,
+            reverse,
+            haplotype,
+        );
+        self.set_feature_count(offset, mod_state.primary_base);
+        self.incr_num_reads(rpos, reverse);
+        self.add_probs(offset, mod_state);
+    }
+
+    fn incr_filtered_count(
+        &mut self,
+        rpos: u32,
+        canonical_base: DnaBase,
+        reverse: bool,
+        haplotype: u8,
+    ) {
+        self.counts_matrix.incr_filtered_count(
+            rpos,
+            canonical_base,
+            reverse,
+            haplotype,
+        );
+        self.incr_num_reads(rpos, reverse);
+    }
+
+    fn incr_diff_call(
+        &mut self,
+        rpos: u32,
+        base: DnaBase,
+        ref_base: DnaBase,
+        reverse: bool,
+        haplotype: u8,
+    ) {
+        self.counts_matrix
+            .incr_diff_call(rpos, base, ref_base, reverse, haplotype);
+        todo!()
+    }
+
+    fn stride(&self, dna_mod_option: DnaModOption) -> usize {
+        todo!()
+    }
+
+    fn strand_width(&self) -> usize {
+        todo!()
+    }
+
+    fn reached_max_depth(
+        &self,
+        rpos: u32,
+        reverse: bool,
+        haplotype: u8,
+    ) -> bool {
+        self.counts_matrix.reached_max_depth(rpos, reverse, haplotype)
+    }
+
+    fn decode(
+        &self,
+        start_pos: u32,
+        _mod_code_op: DnaModOption,
+        _phased: bool,
+    ) -> Vec<PileupFeatureCounts2> {
+        let pos_counts =
+            &self.counts_matrix.inner()[0..(self.counts_matrix.strand_width())];
+        let neg_counts =
+            &self.counts_matrix.inner()[self.counts_matrix.strand_width()
+                ..(self.counts_matrix.strand_width() * 2)];
+        let pos_pfcs = slice_to_counts_dynamic(
+            pos_counts,
+            start_pos,
+            '+',
+            &self.mod_codes,
+        );
+        let pos_scored = AddsModScores::new(
+            &self.probs[..self.strand_width],
+            self.n_mods_per_position.slice(..self.strand_width),
+            &self.num_reads[..self.strand_width],
+            pos_pfcs,
+        );
+        let neg_pfcs = slice_to_counts_dynamic(
+            neg_counts,
+            start_pos,
+            '-',
+            &self.mod_codes,
+        );
+        let neg_scored = AddsModScores::new(
+            &self.probs[self.strand_width..],
+            self.n_mods_per_position.slice(self.strand_width..),
+            &self.num_reads[self.strand_width..],
+            neg_pfcs,
+        );
+        pos_scored
+            .into_iter()
+            .zip(neg_scored.into_iter())
+            .flat_map(|(p, n)| [p, n])
+            .collect()
+    }
+
+    fn decode_inner(
+        &self,
+        start_pos: u32,
+        mod_code_op: DnaModOption,
+        pos_range: Range<usize>,
+        neg_range: Range<usize>,
+    ) -> Vec<PileupFeatureCounts2> {
+        todo!()
+    }
+
+    fn inner(&self) -> &[u16] {
+        todo!()
+    }
 }
 
 fn slice_to_counts_dynamic<'a>(
@@ -2042,6 +2412,7 @@ fn slice_to_counts_dynamic<'a>(
                         position,
                         strand,
                         filtered_coverage,
+                        filtered_coverage,
                         *code,
                         n_canonical,
                         n_modified,
@@ -2075,6 +2446,7 @@ fn slice_to_counts_dna_all_context(
             position,
             strand,
             filtered_coverage_a,
+            filtered_coverage_a,
             SIX_METHYL_ADENINE,
             chunk[CAN_A_OFFSET],
             chunk[METH_A_OFFSET],
@@ -2098,6 +2470,7 @@ fn slice_to_counts_dna_all_context(
             position,
             strand,
             filtered_coverage_c,
+            filtered_coverage_c,
             methyl_code,
             chunk[CAN_C_OFFSET],
             chunk[METH_C_OFFSET],
@@ -2112,6 +2485,7 @@ fn slice_to_counts_dna_all_context(
             let third_mod_c_record = PileupFeatureCounts2::new(
                 position,
                 strand,
+                filtered_coverage_c,
                 filtered_coverage_c,
                 code,
                 chunk[CAN_C_OFFSET],
@@ -2145,6 +2519,7 @@ fn slice_to_counts_dna_c_combine(
             let meth_c_record = PileupFeatureCounts2::new(
                 position,
                 strand,
+                filtered_coverage_c,
                 filtered_coverage_c,
                 ANY_CYTOSINE,
                 chunk[CAN_C_OFFSET],
@@ -2193,6 +2568,107 @@ fn calc_offset_dyn<const STRANDS: usize>(
             + (strand_width * 2 * haplotype as usize)
     } else {
         rpos as usize * dim + (strand_width * STRANDS * haplotype as usize)
+    }
+}
+
+struct AddsModScores<'a, I> {
+    scores: &'a [half::f16],
+    feature_counts: SmallNumbersSlice<'a>,
+    num_reads: &'a [u16],
+    pfcs: I,
+    curr_mod: usize,
+    mods_at_position: usize,
+    mod_scores: [u16; 4],
+    curr_idx: usize,
+}
+
+impl<'a, I: Iterator<Item = PileupFeatureCounts2>> AddsModScores<'a, I> {
+    fn new(
+        scores: &'a [half::f16],
+        feature_counts: SmallNumbersSlice<'a>,
+        num_reads: &'a [u16],
+        pfcs: I,
+    ) -> Self {
+        let mut this = Self {
+            scores,
+            feature_counts,
+            num_reads,
+            pfcs,
+            curr_mod: 0,
+            mods_at_position: 0,
+            mod_scores: [0u16; 4],
+            curr_idx: 0,
+        };
+        this.calc_scores();
+        this
+    }
+
+    fn calc_scores(&mut self) {
+        let mod_count =
+            self.feature_counts.get(self.curr_idx).unwrap().value().unwrap()
+                as usize;
+        let n_classes = mod_count + 1;
+        let offset = self.curr_idx;
+        let total_evidence = self.scores[offset].to_f32() + 1e-30f32;
+        let num_reads = self.num_reads[offset] as f32;
+        for k in 0..n_classes {
+            assert!(k < 4);
+            let evidence = self.scores[offset + 1 + k].to_f32();
+            let logsum_prob = self.scores[offset + 1 + n_classes + k].to_f32();
+            let stioch = evidence / total_evidence;
+            let exp = (logsum_prob / num_reads)
+                * (1f32 + 10f32.powf(2f32 * (stioch - 1f32)));
+            let score = 1f32 - 10f32.powf(exp);
+            let score = Self::score_bin(score);
+            self.mod_scores[k] = score;
+        }
+
+        todo!()
+    }
+
+    fn score_bin(score: f32) -> u16 {
+        const DIGITIZATION: f32 = 1000.0;
+
+        if !score.is_finite() {
+            panic!("score must be finite");
+        }
+
+        let score = score.clamp(0.0, 1.0);
+        (score * DIGITIZATION).ceil() as u16
+    }
+
+    fn move_forward(&mut self) {
+        self.curr_idx += 1;
+        self.calc_scores();
+    }
+
+    fn get_mod_score(&self) -> u16 {
+        self.mod_scores[self.curr_mod]
+    }
+}
+
+impl<'a, I: Iterator<Item = PileupFeatureCounts2>> Iterator
+    for AddsModScores<'a, I>
+{
+    type Item = PileupFeatureCounts2;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let Some(mut pfc) = self.pfcs.next() else {
+            return None;
+        };
+        if self.curr_mod == self.mods_at_position {
+            self.move_forward();
+        }
+
+        if pfc.is_valid() {
+            let score = self.get_mod_score();
+            pfc.score = score;
+            self.curr_mod += 1;
+            Some(pfc)
+        } else {
+            self.curr_mod += 1;
+            Some(pfc)
+        }
     }
 }
 
@@ -2389,6 +2865,7 @@ impl Tally2 {
                             Some(PileupFeatureCounts2::new(
                                 relative_position.saturating_add(start_pos),
                                 strand,
+                                filtered_coverage,
                                 filtered_coverage,
                                 mod_code,
                                 n_canonical,

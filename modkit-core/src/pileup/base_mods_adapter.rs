@@ -23,6 +23,8 @@ pub(crate) struct ModState {
     pub primary_base: DnaBase,
     pub inferred: bool,
     pub mod_qual: u8,
+    pub mod_quals: [u8; 4],
+    pub mod_codes: [ModCodeRepr; 4],
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -282,35 +284,35 @@ impl<'a, const SIZE: usize> BaseModsAdapter<'a, SIZE> {
         (mod_pos, inferred)
     }
 
-    pub fn next_modified_position_probs<const NMODS: usize>(
-        &mut self,
-    ) -> MkResult<Option<ModPosProbs<NMODS>>> {
-        let (mod_pos, inferred) = self.next_modified_position_inner();
-        if let Some(mod_pos) = mod_pos {
-            let base = if self.reverse {
-                base_complement(self.seq[mod_pos])
-            } else {
-                self.seq[mod_pos]
-            };
-            let mut mod_pos_probs =
-                ModPosProbs::<NMODS>::new(base, mod_pos, inferred);
-            let mut j = 0usize;
-            for i in 0..self.n_codes {
-                if self.canonical_bases[i] == base
-                    && self.mm_next[i].map(|x| x == 0).unwrap_or(false)
-                {
-                    let q = self.ml.get(self.ml_pos[i]).unwrap();
-                    mod_pos_probs.mod_quals[j] = q;
-                    j += 1;
-                }
-            }
-            self.move_forward(mod_pos, base);
+    // pub fn next_modified_position_probs<const NMODS: usize>(
+    //     &mut self,
+    // ) -> MkResult<Option<ModPosProbs<NMODS>>> {
+    //     let (mod_pos, inferred) = self.next_modified_position_inner();
+    //     if let Some(mod_pos) = mod_pos {
+    //         let base = if self.reverse {
+    //             base_complement(self.seq[mod_pos])
+    //         } else {
+    //             self.seq[mod_pos]
+    //         };
+    //         let mut mod_pos_probs =
+    //             ModPosProbs::<NMODS>::new(base, mod_pos, inferred);
+    //         let mut j = 0usize;
+    //         for i in 0..self.n_codes {
+    //             if self.canonical_bases[i] == base
+    //                 && self.mm_next[i].map(|x| x == 0).unwrap_or(false)
+    //             {
+    //                 let q = self.ml.get(self.ml_pos[i]).unwrap();
+    //                 mod_pos_probs.mod_quals[j] = q;
+    //                 j += 1;
+    //             }
+    //         }
+    //         self.move_forward(mod_pos, base);
 
-            Ok(Some(mod_pos_probs))
-        } else {
-            Ok(None)
-        }
-    }
+    //         Ok(Some(mod_pos_probs))
+    //     } else {
+    //         Ok(None)
+    //     }
+    // }
 
     pub fn next_modified_position(
         &mut self,
@@ -327,11 +329,17 @@ impl<'a, const SIZE: usize> BaseModsAdapter<'a, SIZE> {
                 self.seq[mod_pos]
             };
             let mut mod_code = ModCodeRepr::Code(base as char);
+            let mut mod_codes = [mod_code; 4];
+            let mut mod_quals = [0u8; 4];
+            let mut j = 0usize;
             for i in 0..self.n_codes {
                 if self.canonical_bases[i] == base
                     && self.mm_next[i].map(|x| x == 0).unwrap_or(false)
                 {
                     let q = self.ml.get(self.ml_pos[i]).unwrap();
+                    mod_quals[j] = q;
+                    mod_codes[j] = self.mod_codes[i];
+                    j += 1;
                     if q > mod_qual {
                         mod_code = self.mod_codes[i];
                         mod_qual = q;
@@ -351,6 +359,8 @@ impl<'a, const SIZE: usize> BaseModsAdapter<'a, SIZE> {
                     primary_base,
                     inferred,
                     canonical_qual,
+                    mod_quals,
+                    mod_codes,
                 ))
             } else {
                 let mod_threshold = mod_thresholds
@@ -372,6 +382,8 @@ impl<'a, const SIZE: usize> BaseModsAdapter<'a, SIZE> {
                     primary_base,
                     inferred,
                     mod_qual,
+                    mod_quals,
+                    mod_codes,
                 ))
             };
 
@@ -1009,7 +1021,7 @@ mod base_mods_adapter_tests {
         let record = make_record(mm, &ml, seq, None, false);
         let mut scanner = BaseModsAdapter::<2>::new(&record).unwrap();
         while let Some(probs) =
-            scanner.next_modified_position_probs::<2>().unwrap()
+            scanner.next_modified_position([0f32; 4], &[]).unwrap()
         {
             dbg!(probs);
         }
