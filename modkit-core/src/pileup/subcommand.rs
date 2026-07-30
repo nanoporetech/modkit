@@ -10,6 +10,7 @@ use crossbeam_channel::bounded;
 use indicatif::{MultiProgress, ParallelProgressIterator};
 use itertools::Itertools;
 use log::{debug, error, info, warn};
+use log_once::info_once;
 use rayon::prelude::*;
 use rust_htslib::bam::{self, HeaderView, Read};
 
@@ -36,8 +37,8 @@ use crate::pileup::bedrmod::BedRModArgs;
 use crate::pileup::duplex::{process_region_duplex_batch, DuplexModBasePileup};
 use crate::pileup::pileup_processor::{
     CountsMatrix, DnaAllContext, DnaCpGCombineStrands, DnaCytosineCombine,
-    DnaModOption, DnaPileupWorker, Dynamic, GenericPileupWorker, PileupWorker,
-    DNA_BASES_CYTOSINE_FIRST,
+    DnaModOption, DnaPileupWorker, Dynamic, DynamicModScore,
+    GenericPileupWorker, PileupWorker, ProbsMatrix, DNA_BASES_CYTOSINE_FIRST,
 };
 use crate::pileup::{ModBasePileup2, PileupNumericOptions};
 use crate::position_filter::StrandedPositionFilter;
@@ -1464,26 +1465,55 @@ impl ModBamPileup {
                         )?;
                         workers.push(Box::new(worker))
                     } else {
-                        let worker = DnaPileupWorker::<
-                            Dynamic,
-                            CountsMatrix,
-                            2,
-                            true,
-                        >::new(
-                            &in_bam_fp,
-                            ref_fasta,
-                            self.phased,
-                            base_thresholds,
-                            motif_bases,
-                            dna_mod_option,
-                            self.allow_non_primary,
-                            mod_codes.clone(),
-                            per_mod_thresholds.clone(),
-                            edge_filter.as_ref(),
-                            0,
-                            self.max_depth,
-                        )?;
-                        workers.push(Box::new(worker))
+                        if self.bedrmodargs.enabled() {
+                            master_progress.suspend(|| {
+                                info_once!(
+                                    "enabling modscore calculation with \
+                                     bedRMod option"
+                                )
+                            });
+                            let worker = DnaPileupWorker::<
+                                DynamicModScore,
+                                ProbsMatrix<CountsMatrix>,
+                                2,
+                                true,
+                            >::new(
+                                &in_bam_fp,
+                                ref_fasta,
+                                false,
+                                base_thresholds,
+                                motif_bases,
+                                dna_mod_option,
+                                self.allow_non_primary,
+                                mod_codes.clone(),
+                                per_mod_thresholds.clone(),
+                                edge_filter.as_ref(),
+                                0,
+                                self.max_depth,
+                            )?;
+                            workers.push(Box::new(worker))
+                        } else {
+                            let worker = DnaPileupWorker::<
+                                Dynamic,
+                                CountsMatrix,
+                                2,
+                                true,
+                            >::new(
+                                &in_bam_fp,
+                                ref_fasta,
+                                self.phased,
+                                base_thresholds,
+                                motif_bases,
+                                dna_mod_option,
+                                self.allow_non_primary,
+                                mod_codes.clone(),
+                                per_mod_thresholds.clone(),
+                                edge_filter.as_ref(),
+                                0,
+                                self.max_depth,
+                            )?;
+                            workers.push(Box::new(worker))
+                        }
                     }
                 }
             }

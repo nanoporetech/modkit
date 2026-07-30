@@ -10,7 +10,7 @@ use rust_htslib::bam::{
 
 use crate::{
     errs::MkResult,
-    mod_base_code::{DnaBase, ModCodeRepr},
+    mod_base_code::{index_for_code, DnaBase, ModCodeRepr},
     util::qual_to_prob,
 };
 
@@ -331,15 +331,15 @@ impl<'a, const SIZE: usize> BaseModsAdapter<'a, SIZE> {
             let mut mod_code = ModCodeRepr::Code(base as char);
             let mut mod_codes = [mod_code; 4];
             let mut mod_quals = [0u8; 4];
-            let mut j = 0usize;
+            // let mut j = 0usize;
             for i in 0..self.n_codes {
                 if self.canonical_bases[i] == base
                     && self.mm_next[i].map(|x| x == 0).unwrap_or(false)
                 {
                     let q = self.ml.get(self.ml_pos[i]).unwrap();
+                    let j = index_for_code(self.mod_codes[i]);
                     mod_quals[j] = q;
                     mod_codes[j] = self.mod_codes[i];
-                    j += 1;
                     if q > mod_qual {
                         mod_code = self.mod_codes[i];
                         mod_qual = q;

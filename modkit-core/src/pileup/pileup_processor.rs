@@ -1,12 +1,13 @@
 use std::{
-    cmp::Ordering, collections::HashMap, marker::PhantomData, ops::Range,
-    path::PathBuf, todo,
+    assert_eq, cmp::Ordering, collections::HashMap, marker::PhantomData,
+    ops::Range, path::PathBuf,
 };
 
 use anyhow::{anyhow, bail};
 use bitvec::slice::BitSlice;
 use common_macros::hash_map;
 use itertools::Itertools;
+use log::debug;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::BitOrAssign;
 
@@ -18,8 +19,8 @@ use crate::{
         MmTagInfo,
     },
     mod_base_code::{
-        DnaBase, ModCodeRepr, ANY_CYTOSINE, HYDROXY_METHYL_CYTOSINE,
-        METHYL_CYTOSINE, SIX_METHYL_ADENINE,
+        index_for_code, DnaBase, ModCodeRepr, ANY_CYTOSINE,
+        HYDROXY_METHYL_CYTOSINE, METHYL_CYTOSINE, SIX_METHYL_ADENINE,
     },
     motifs::motif_bed::MotifInfo,
     pileup::{
@@ -2025,7 +2026,7 @@ impl<const STRANDS: usize, const CHECK_DEPTH: bool>
     }
 
     fn inner(&self) -> &[u16] {
-        todo!()
+        &self.inner
     }
 }
 
@@ -2046,83 +2047,100 @@ impl<M> ProbsMatrix<M> {
     fn calc_strand_width(width: usize, max_codes_per_base: usize) -> usize {
         let terms_per_position = max_codes_per_base + 1usize;
         // per class evidence and marginal logprob and total evidence
-        (terms_per_position * 2 + 1) * width
+
+        let x = (terms_per_position * 2 + 1) * width;
+        debug!("calc_strand_width: width={width}, strand_width={x}");
+        x
     }
 
-    fn index_for_code(mod_code: ModCodeRepr) -> usize {
-        match mod_code {
-            // A
-            crate::mod_base_code::SIX_METHYL_ADENINE => 1usize,
-            crate::mod_base_code::INOSINE => 2usize,
-            crate::mod_base_code::TWO_OME_ADENINE => 3usize,
-            // C
-            crate::mod_base_code::METHYL_CYTOSINE => 1usize,
-            crate::mod_base_code::TWO_OME_CYTOSINE => 2usize,
-            // U
-            crate::mod_base_code::PSEUDOURIDINE => 1usize,
-            crate::mod_base_code::TWO_OME_URACIL => 2usize,
-            // G
-            crate::mod_base_code::TWO_OME_GUANINE => 1usize,
-            _ => unreachable!(),
-        }
+    fn calc_width(&self) -> usize {
+        assert!(self.max_codes_per_base > 0);
+        self.strand_width / ((2 * self.max_codes_per_base) + 3)
     }
 
-    fn add_probs(&mut self, offset: usize, mod_state: ModState) {
-        let mod_count =
-            self.n_mods_per_position[offset].value().unwrap() as usize;
-        let mod_count = mod_count + 1; // for unmodified
+    fn add_probs(&mut self, rpos: u32, reverse: bool, mod_state: ModState) {
+        let terms_per_position = ((self.max_codes_per_base + 1) * 2) + 1;
+        let probs_offset = (terms_per_position * (rpos as usize))
+            + (self.strand_width * reverse as usize);
+        let feature_count_idx =
+            rpos as usize + (self.strand_width * reverse as usize);
+
+        assert!(feature_count_idx <= self.n_mods_per_position.len());
+        assert!(probs_offset <= self.probs.len());
+
+        let mod_count = self.n_mods_per_position[feature_count_idx]
+            .value()
+            .unwrap() as usize;
         assert!(mod_count > 0);
-        let prior = 1f32 / mod_count as f32;
+        let prior = 1f32 / (mod_count + 1) as f32;
         let mut wc = 0usize;
         let mut argmax_prob = f32::MIN;
         let mut canonical_qual = 255u8;
         let mut read_kl_term = 0f32;
-        for i in 0..mod_count {
-            let mod_code = mod_state.mod_codes[i];
-            let mod_qual = mod_state.mod_quals[i];
-            canonical_qual = canonical_qual.saturating_sub(mod_qual);
-            let p = qual_to_prob(mod_qual);
-            let ratio = (p / prior).max(1e-30f32);
-            let kl = p * ratio.log2();
-            read_kl_term += kl;
-            if p > argmax_prob {
-                wc = Self::index_for_code(mod_code);
-                argmax_prob = p;
+        debug!("rpos={rpos},mod_state={mod_state:?},mod_count={mod_count}");
+        if !mod_state.inferred {
+            for i in 0..mod_count {
+                let mod_code = mod_state.mod_codes[i];
+                let mod_qual = mod_state.mod_quals[i];
+                canonical_qual = canonical_qual.saturating_sub(mod_qual);
+                let p = qual_to_prob(mod_qual);
+                let ratio = (p / prior).max(1e-30f32);
+                let kl = p * ratio.log2();
+                read_kl_term += kl;
+                if p > argmax_prob {
+                    wc = index_for_code(mod_code) + 1; // since 0 is unmodified
+                    argmax_prob = p;
+                }
             }
         }
         let canonical_prob = qual_to_prob(canonical_qual);
+        let can_ratio = (canonical_prob / prior).max(1e-30);
+        let can_kl = canonical_prob * can_ratio.log2();
+        read_kl_term += can_kl;
+
         if canonical_prob > argmax_prob {
             wc = 0;
             argmax_prob = canonical_prob;
         }
         let wc_one_minus_logprob =
             (1f32 - argmax_prob).clamp(1e-30f32, 1f32).log10();
-        let wc_one_minux_logprob = half::f16::from_f32(wc_one_minus_logprob);
+        let wc_one_minus_logprob = half::f16::from_f32(wc_one_minus_logprob);
         let read_kl_term = half::f16::from_f32(read_kl_term);
         // update per class evidence
-        let idx_evidence = offset + wc + 1;
+        let idx_evidence = probs_offset + wc + 1;
         self.probs[idx_evidence] += read_kl_term;
         // update per class marginal logprob
-        let idx_logprob = offset + mod_count + 1 + wc;
-        self.probs[idx_logprob] += wc_one_minux_logprob;
+        let idx_logprob = probs_offset + mod_count + 1 + wc;
+        self.probs[idx_logprob] += wc_one_minus_logprob;
         // total evidence, index is 0
-        self.probs[offset] += read_kl_term;
+        self.probs[probs_offset] += read_kl_term;
+        debug!(
+            "rpos={rpos},read_kl_term={read_kl_term},\
+             wc_one_minus_logprob={wc_one_minus_logprob},total_evidence={}",
+            self.probs[probs_offset]
+        );
     }
 
     // fn calc_scores()
 
-    fn add_modscore<'a, I: Iterator<Item = PileupFeatureCounts2> + 'a>(
-        &self,
-        sl: &'a [half::f16],
-        feature_counts: SmallNumbersSlice<'a>,
-        num_reads: &'a [u16],
-        pfcs: I,
-    ) -> impl Iterator<Item = PileupFeatureCounts2> + 'a {
-        // let terms_per_position = self.max_codes_per_base + 1usize;
-        AddsModScores::new(sl, feature_counts, num_reads, pfcs)
-    }
+    // fn add_modscore<'a, I: Iterator<Item = PileupFeatureCounts2> + 'a>(
+    //     &self,
+    //     sl: &'a [half::f16],
+    //     feature_counts: SmallNumbersSlice<'a>,
+    //     num_reads: &'a [u16],
+    //     pfcs: I,
+    // ) -> impl Iterator<Item = PileupFeatureCounts2> + 'a {
+    //     // let terms_per_position = self.max_codes_per_base + 1usize;
+    //     AddsModScores::new(sl, feature_counts, num_reads, pfcs)
+    // }
 
-    fn set_feature_count(&mut self, offset: usize, reference_base: DnaBase) {
+    fn set_feature_count(
+        &mut self,
+        rpos: u32,
+        reverse: bool,
+        reference_base: DnaBase,
+    ) {
+        let offset = rpos as usize + (self.strand_width * reverse as usize);
         if self.n_mods_per_position[offset] == SmallValue::Unset {
             assert!(self.n_mods_per_base[reference_base as usize] > 0);
             self.n_mods_per_position
@@ -2131,13 +2149,16 @@ impl<M> ProbsMatrix<M> {
                     self.n_mods_per_base[reference_base as usize] as u8,
                 )
                 .unwrap();
+            let xx = self.n_mods_per_position.get(offset).unwrap();
+            debug!("set num mods for {reference_base} to {xx:?} at {offset}");
             assert!(self.n_mods_per_position[offset] != SmallValue::Unset);
         }
     }
 
     fn incr_num_reads(&mut self, rpos: u32, reverse: bool) {
-        let offset = (rpos as usize) + (self.strand_width * reverse as usize);
+        let offset = rpos as usize + (self.strand_width * reverse as usize);
         self.num_reads[offset] = self.num_reads[offset].saturating_add(1);
+        debug_assert!(self.num_reads[offset] > 0);
     }
 }
 
@@ -2165,25 +2186,21 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
             codes_per_base.get(&DnaBase::G).copied().unwrap_or(0usize),
             codes_per_base.get(&DnaBase::T).copied().unwrap_or(0usize),
         ];
+        debug!("mod_codes={mod_codes:?}");
         for x in n_classes.iter() {
             assert!(*x <= 4);
         }
-        let max_codes_per_base =
-            n_classes.iter().max().copied().unwrap().saturating_add(1);
+        let max_codes_per_base = n_classes.iter().max().copied().unwrap();
         let counts_matrix =
             M::new(width, false, mod_codes.clone(), motif_offset, max_depth);
 
-        // +1 for unmodified
-        // let terms_per_position = max_codes_per_base + 1usize;
-        // per class evidence and marginal logprob and total evidence
-        let strand_width = Self::calc_strand_width(max_codes_per_base, width);
-        // let strand_width = (terms_per_position * 2 + 1) * width;
+        let strand_width = Self::calc_strand_width(width, max_codes_per_base);
         let size = strand_width * 2; // two strands
         let probs = vec![half::f16::ZERO; size];
         let feature_counts = SmallCounts::with_len(width * 2); // 2 strands
         let num_reads = vec![0u16; width * 2];
 
-        Self {
+        let this = Self {
             counts_matrix,
             probs,
             num_reads,
@@ -2192,18 +2209,30 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
             mod_codes,
             n_mods_per_position: feature_counts,
             max_codes_per_base,
-        }
+        };
+        assert_eq!(
+            this.calc_width(),
+            width,
+            "max_codes_per_base={max_codes_per_base}, \
+             strand_width={strand_width}, width={width}, \
+             this.strand_width()={}",
+            this.strand_width
+        );
+        this
     }
 
     fn reset(&mut self, width: usize, _phased: bool) {
         self.counts_matrix.reset(width, false);
-        self.probs.iter_mut().for_each(|x| *x = half::f16::ZERO);
+        // reset all parts
         let strand_width =
             Self::calc_strand_width(width, self.max_codes_per_base);
-        let size = strand_width * 2;
         self.strand_width = strand_width;
+        let size = strand_width * 2;
+        self.probs.iter_mut().for_each(|x| *x = half::f16::ZERO);
         self.probs.resize(size, half::f16::ZERO);
-        self.n_mods_per_position.reset();
+        self.num_reads.iter_mut().for_each(|x| *x = 0u16);
+        self.num_reads.resize(width * 2, 0u16);
+        self.n_mods_per_position.reset(width * 2);
     }
 
     fn incr_delete(&mut self, rpos: u32, reverse: bool, haplotype: u8) {
@@ -2229,16 +2258,9 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
             reverse,
             haplotype,
         );
-        let offset = calc_offset_dyn::<2>(
-            rpos,
-            self.strand_width,
-            self.max_codes_per_base * 2 + 1,
-            reverse,
-            haplotype,
-        );
-        self.set_feature_count(offset, reference_base);
+        self.set_feature_count(rpos, reverse, reference_base);
         self.incr_num_reads(rpos, reverse);
-        self.add_probs(offset, mod_state);
+        self.add_probs(rpos, reverse, mod_state);
     }
 
     fn incr_modified_count(
@@ -2256,16 +2278,9 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
             haplotype,
             combine_mods,
         );
-        let offset = calc_offset_dyn::<2>(
-            rpos,
-            self.strand_width,
-            self.max_codes_per_base * 2 + 1,
-            reverse,
-            haplotype,
-        );
-        self.set_feature_count(offset, mod_state.primary_base);
+        self.set_feature_count(rpos, reverse, mod_state.primary_base);
         self.incr_num_reads(rpos, reverse);
-        self.add_probs(offset, mod_state);
+        self.add_probs(rpos, reverse, mod_state);
     }
 
     fn incr_filtered_count(
@@ -2298,7 +2313,7 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
     }
 
     fn stride(&self, dna_mod_option: DnaModOption) -> usize {
-        todo!()
+        self.counts_matrix.stride(dna_mod_option)
     }
 
     fn strand_width(&self) -> usize {
@@ -2320,6 +2335,18 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
         _mod_code_op: DnaModOption,
         _phased: bool,
     ) -> Vec<PileupFeatureCounts2> {
+        let width = self.calc_width();
+        assert_eq!(
+            self.n_mods_per_position.len(),
+            width * 2,
+            "n_mods_per_position incorrect length"
+        );
+        assert_eq!(
+            self.num_reads.len(),
+            width * 2,
+            "num reads incrorrect length"
+        );
+        assert_eq!(self.probs.len(), self.strand_width * 2);
         let pos_counts =
             &self.counts_matrix.inner()[0..(self.counts_matrix.strand_width())];
         let neg_counts =
@@ -2332,9 +2359,11 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
             &self.mod_codes,
         );
         let pos_scored = AddsModScores::new(
+            start_pos,
+            self.max_codes_per_base,
             &self.probs[..self.strand_width],
-            self.n_mods_per_position.slice(..self.strand_width),
-            &self.num_reads[..self.strand_width],
+            self.n_mods_per_position.slice(..width),
+            &self.num_reads[..width],
             pos_pfcs,
         );
         let neg_pfcs = slice_to_counts_dynamic(
@@ -2344,9 +2373,11 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
             &self.mod_codes,
         );
         let neg_scored = AddsModScores::new(
+            start_pos,
+            self.max_codes_per_base,
             &self.probs[self.strand_width..],
-            self.n_mods_per_position.slice(self.strand_width..),
-            &self.num_reads[self.strand_width..],
+            self.n_mods_per_position.slice(width..),
+            &self.num_reads[width..],
             neg_pfcs,
         );
         pos_scored
@@ -2580,10 +2611,14 @@ struct AddsModScores<'a, I> {
     mods_at_position: usize,
     mod_scores: [u16; 4],
     curr_idx: usize,
+    start_pos: u32,
+    max_codes_per_base: usize,
 }
 
 impl<'a, I: Iterator<Item = PileupFeatureCounts2>> AddsModScores<'a, I> {
     fn new(
+        start_pos: u32,
+        max_codes_per_base: usize,
         scores: &'a [half::f16],
         feature_counts: SmallNumbersSlice<'a>,
         num_reads: &'a [u16],
@@ -2591,6 +2626,7 @@ impl<'a, I: Iterator<Item = PileupFeatureCounts2>> AddsModScores<'a, I> {
     ) -> Self {
         let mut this = Self {
             scores,
+            max_codes_per_base,
             feature_counts,
             num_reads,
             pfcs,
@@ -2598,51 +2634,94 @@ impl<'a, I: Iterator<Item = PileupFeatureCounts2>> AddsModScores<'a, I> {
             mods_at_position: 0,
             mod_scores: [0u16; 4],
             curr_idx: 0,
+            start_pos,
         };
-        this.calc_scores();
+        debug!("new: feature_counts.len()={}", feature_counts.len());
+        if !feature_counts.is_empty() {
+            this.set_state(this.curr_idx);
+        }
+
         this
     }
 
     fn calc_scores(&mut self) {
-        let mod_count =
-            self.feature_counts.get(self.curr_idx).unwrap().value().unwrap()
-                as usize;
+        assert!(self.feature_counts.len() > 0);
+        let Some(mod_count) = self
+            .feature_counts
+            .get(self.curr_idx)
+            .expect(&format!("should have elem at {}", self.curr_idx))
+            .value()
+        else {
+            self.mod_scores.iter_mut().for_each(|x| *x = 0);
+            self.mods_at_position = 0usize;
+            return;
+        };
+        let mod_count = mod_count as usize;
+        self.mods_at_position = mod_count;
         let n_classes = mod_count + 1;
-        let offset = self.curr_idx;
-        let total_evidence = self.scores[offset].to_f32() + 1e-30f32;
-        let num_reads = self.num_reads[offset] as f32;
+
+        let terms_per_position = ((self.max_codes_per_base + 1) * 2) + 1;
+        let probs_offset = terms_per_position * self.curr_idx;
+        let feature_count_idx = self.curr_idx;
+
+        let total_evidence = self.scores[probs_offset].to_f32() + 1e-30f32;
+        let num_reads = self.num_reads[feature_count_idx] as f32;
+        debug!("num_reads={num_reads},offset={probs_offset}");
         for k in 0..n_classes {
             assert!(k < 4);
-            let evidence = self.scores[offset + 1 + k].to_f32();
-            let logsum_prob = self.scores[offset + 1 + n_classes + k].to_f32();
+            let evidence = self.scores[probs_offset + 1 + k].to_f32();
+            let logsum_prob =
+                self.scores[probs_offset + 1 + n_classes + k].to_f32();
             let stioch = evidence / total_evidence;
             let exp = (logsum_prob / num_reads)
                 * (1f32 + 10f32.powf(2f32 * (stioch - 1f32)));
             let score = 1f32 - 10f32.powf(exp);
+            debug!(
+                "score={score},evidence={evidence}, \
+                 logsum_prob={logsum_prob}, total_evidence={total_evidence}, \
+                 exp={exp}, num_reads={num_reads}, mod_count={mod_count}, \
+                 n_classes={n_classes},k={k}"
+            );
+            assert!(
+                !score.is_nan(),
+                "NaN score. evidence={evidence}, logsum_prob={logsum_prob}, \
+                 total_evidence={total_evidence}, exp={exp}, \
+                 num_reads={num_reads}, mod_count={mod_count}, \
+                 n_classes={n_classes},k={k}"
+            );
             let score = Self::score_bin(score);
+            debug!("pos={},k={k},score={score}", self.curr_idx);
             self.mod_scores[k] = score;
         }
-
-        todo!()
     }
 
     fn score_bin(score: f32) -> u16 {
-        const DIGITIZATION: f32 = 1000.0;
+        const DIGITIZATION: f32 = 1000.0f32;
 
         if !score.is_finite() {
-            panic!("score must be finite");
+            panic!("score must be finite, got {}", score);
         }
 
         let score = score.clamp(0.0, 1.0);
         (score * DIGITIZATION).ceil() as u16
     }
 
-    fn move_forward(&mut self) {
-        self.curr_idx += 1;
+    fn set_state(&mut self, idx: usize) {
+        self.curr_idx = idx;
+        self.curr_mod = 0;
+        assert!(self.feature_counts.len() > 0);
+        assert!(self.scores.len() > 0);
+        assert!(self.num_reads.len() > 0);
         self.calc_scores();
+        // debug!("set num_mods to {} at {idx}", self.mods_at_position);
     }
 
     fn get_mod_score(&self) -> u16 {
+        assert!(
+            self.curr_mod < self.mod_scores.len(),
+            "can't get mod at index {}",
+            self.curr_mod
+        );
         self.mod_scores[self.curr_mod]
     }
 }
@@ -2656,19 +2735,39 @@ impl<'a, I: Iterator<Item = PileupFeatureCounts2>> Iterator
         let Some(mut pfc) = self.pfcs.next() else {
             return None;
         };
-        if self.curr_mod == self.mods_at_position {
-            self.move_forward();
+        if self.feature_counts.len() == 0 {
+            return Some(pfc);
         }
-
-        if pfc.is_valid() {
+        let idx = pfc
+            .position
+            .checked_sub(self.start_pos)
+            .expect("position should be more than start_pos")
+            as usize;
+        if idx > self.curr_idx {
+            self.set_state(idx);
+        }
+        if !pfc.is_valid() || self.mods_at_position == 0 {
+            return Some(pfc);
+        } else {
             let score = self.get_mod_score();
             pfc.score = score;
+            debug!("set score! {score} mod={}", self.curr_mod);
             self.curr_mod += 1;
-            Some(pfc)
-        } else {
-            self.curr_mod += 1;
-            Some(pfc)
+            return Some(pfc);
         }
+        // if self.curr_mod >= self.mods_at_position {
+        //     self.move_forward();
+        // }
+
+        // if pfc.is_valid() {
+        //     let score = self.get_mod_score();
+        //     pfc.score = score;
+        //     self.curr_mod += 1;
+        //     Some(pfc)
+        // } else {
+        //     self.curr_mod += 1;
+        //     Some(pfc)
+        // }
     }
 }
 

@@ -132,8 +132,12 @@ impl SmallCounts {
         }
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self, length: usize) {
         self.bits.iter_mut().for_each(|mut x| *x = false);
+        let bit_len = length
+            .checked_mul(Self::BITS_PER_VALUE)
+            .expect("SmallNumbers length overflow");
+        self.bits.resize(bit_len, false);
     }
 }
 
