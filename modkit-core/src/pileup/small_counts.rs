@@ -11,18 +11,18 @@ use bitvec::{
 #[repr(u8)]
 pub enum SmallValue {
     Unset = 0b00,
-    Two = 0b01,
-    Three = 0b10,
-    Four = 0b11,
+    One = 0b01,
+    Two = 0b10,
+    Three = 0b11,
 }
 
 impl SmallValue {
     fn decode(encoded: u8) -> Self {
         match encoded {
             0b00 => Self::Unset,
-            0b01 => Self::Two,
-            0b10 => Self::Three,
-            0b11 => Self::Four,
+            0b01 => Self::One,
+            0b10 => Self::Two,
+            0b11 => Self::Three,
             _ => unreachable!("a two-bit field cannot exceed 3"),
         }
     }
@@ -31,9 +31,9 @@ impl SmallValue {
     pub fn value(self) -> Option<u8> {
         match self {
             Self::Unset => None,
+            Self::One => Some(1),
             Self::Two => Some(2),
             Self::Three => Some(3),
-            Self::Four => Some(4),
         }
     }
 
@@ -47,10 +47,10 @@ impl TryFrom<u8> for SmallValue {
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
+            1 => Ok(Self::One),
             2 => Ok(Self::Two),
             3 => Ok(Self::Three),
-            4 => Ok(Self::Four),
-            _ => bail!("value must be 2, 3, or 4"),
+            _ => bail!("value must be 1, 2, or 3"),
         }
     }
 }
@@ -112,7 +112,7 @@ impl SmallCounts {
             .store_le::<u8>(value as u8);
     }
 
-    /// Convenience method accepting the numeric values 2, 3, or 4.
+    /// Convenience method accepting the numeric values 1, 2, or 3.
     pub fn set_number(
         &mut self,
         index: usize,
@@ -190,9 +190,9 @@ impl Index<usize> for SmallCounts {
     fn index(&self, index: usize) -> &Self::Output {
         const DECODE: [SmallValue; 4] = [
             SmallValue::Unset,
+            SmallValue::One,
             SmallValue::Two,
             SmallValue::Three,
-            SmallValue::Four,
         ];
 
         let start = index
@@ -302,14 +302,14 @@ mod small_counts_tests {
         let v = values[1];
         assert_eq!(v, SmallValue::Unset);
 
-        values.set(1, SmallValue::Four);
-        values.set(2, SmallValue::Two);
+        values.set(1, SmallValue::Three);
+        values.set(2, SmallValue::One);
 
-        assert_eq!(values[1], SmallValue::Four);
-        assert_eq!(values[2], SmallValue::Two);
+        assert_eq!(values[1], SmallValue::Three);
+        assert_eq!(values[2], SmallValue::One);
         assert_eq!(values[0], SmallValue::Unset);
         let sl = values.slice(2..6);
         assert_eq!(sl.len(), 4);
-        assert_eq!(sl.get(0).unwrap(), SmallValue::Two);
+        assert_eq!(sl.get(0).unwrap(), SmallValue::One);
     }
 }

@@ -1,5 +1,7 @@
 use std::string::FromUtf8Error;
 
+use crate::mod_base_code::ModCodeRepr;
+
 pub type MkResult<T, E = MkError> = Result<T, E>;
 
 #[derive(thiserror::Error, Debug)]
@@ -45,6 +47,8 @@ pub enum MkError {
     // Pileup-specific
     #[error("invalid-implicit-mode")]
     InvalidImplicitMode,
+    #[error("unexpected-mod-code-{}", .0)]
+    UnexpectedModCode(ModCodeRepr),
 
     // Adjust
     #[error("invalid-collapse-method")]

@@ -457,21 +457,3 @@ impl FromStr for ModifiedBasesOptions {
         }
     }
 }
-
-pub(crate) fn index_for_code(mod_code: ModCodeRepr) -> usize {
-    match mod_code {
-        // A
-        crate::mod_base_code::INOSINE => 0usize,
-        crate::mod_base_code::TWO_OME_ADENINE => 1usize,
-        crate::mod_base_code::SIX_METHYL_ADENINE => 2usize,
-        // C
-        crate::mod_base_code::TWO_OME_CYTOSINE => 0usize,
-        crate::mod_base_code::METHYL_CYTOSINE => 1usize,
-        // U
-        crate::mod_base_code::PSEUDOURIDINE => 0usize,
-        crate::mod_base_code::TWO_OME_URACIL => 1usize,
-        // G
-        crate::mod_base_code::TWO_OME_GUANINE => 0usize,
-        _ => unreachable!("nada for {mod_code}"),
-    }
-}

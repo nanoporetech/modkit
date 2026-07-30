@@ -1673,7 +1673,7 @@ impl ModBamPileup {
 
         if n_failed_reads > 0 {
             master_progress.suspend(|| {
-                error!("~{n_failed_reads} failed processing");
+                error!("~{n_failed_reads} reads failed processing");
             });
         }
 

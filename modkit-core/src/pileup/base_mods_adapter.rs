@@ -1,6 +1,7 @@
 use anyhow::{anyhow, bail};
 use bitvec::{order::Lsb0, view::BitView};
 use derive_new::new;
+use log_once::debug_once;
 use memchr::{memchr, memchr_iter};
 use rust_htslib::bam::{
     self,
@@ -9,8 +10,8 @@ use rust_htslib::bam::{
 };
 
 use crate::{
-    errs::MkResult,
-    mod_base_code::{index_for_code, DnaBase, ModCodeRepr},
+    errs::{MkError, MkResult},
+    mod_base_code::{DnaBase, ModCodeRepr},
     util::qual_to_prob,
 };
 
@@ -230,7 +231,7 @@ impl<'a, const SIZE: usize> BaseModsAdapter<'a, SIZE> {
     pub fn next_modified_position_no_thresh(
         &mut self,
     ) -> MkResult<Option<ModState>> {
-        self.next_modified_position([0f32; 4], &Vec::new())
+        self.next_modified_position([0f32; 4], &Vec::new(), &[])
     }
 
     #[inline]
@@ -318,6 +319,7 @@ impl<'a, const SIZE: usize> BaseModsAdapter<'a, SIZE> {
         &mut self,
         filter_thresholds: [f32; 4],
         mod_thresholds: &[(ModCodeRepr, f32)],
+        user_mod_codes: &[(DnaBase, ModCodeRepr)],
     ) -> MkResult<Option<ModState>> {
         let (mod_pos, inferred) = self.next_modified_position_inner();
         let mod_state = if let Some(mod_pos) = mod_pos {
@@ -331,13 +333,31 @@ impl<'a, const SIZE: usize> BaseModsAdapter<'a, SIZE> {
             let mut mod_code = ModCodeRepr::Code(base as char);
             let mut mod_codes = [mod_code; 4];
             let mut mod_quals = [0u8; 4];
-            // let mut j = 0usize;
             for i in 0..self.n_codes {
                 if self.canonical_bases[i] == base
                     && self.mm_next[i].map(|x| x == 0).unwrap_or(false)
                 {
                     let q = self.ml.get(self.ml_pos[i]).unwrap();
-                    let j = index_for_code(self.mod_codes[i]);
+                    let Some(j) = user_mod_codes
+                        .iter()
+                        .filter(|(b, _)| b.as_byte() == base)
+                        .enumerate()
+                        .find_map(|(idx, (_, x))| {
+                            if *x == self.mod_codes[i] {
+                                Some(idx)
+                            } else {
+                                None
+                            }
+                        })
+                    else {
+                        debug_once!(
+                            "unexpected mod code in read: {}",
+                            self.mod_codes[i]
+                        );
+                        return Err(MkError::UnexpectedModCode(
+                            self.mod_codes[i],
+                        ));
+                    };
                     mod_quals[j] = q;
                     mod_codes[j] = self.mod_codes[i];
                     if q > mod_qual {
@@ -620,8 +640,8 @@ mod base_mods_adapter_tests {
     use rust_htslib::bam::{self, record::Aux};
 
     use crate::mod_base_code::{
-        ModCodeRepr, ANY_ADENINE, ANY_CYTOSINE, HYDROXY_METHYL_CYTOSINE,
-        METHYL_CYTOSINE, SIX_METHYL_ADENINE,
+        DnaBase, ModCodeRepr, ANY_ADENINE, ANY_CYTOSINE,
+        HYDROXY_METHYL_CYTOSINE, METHYL_CYTOSINE, SIX_METHYL_ADENINE,
     };
 
     use super::BaseModsAdapter;
@@ -652,7 +672,7 @@ mod base_mods_adapter_tests {
 
         let mut scanner = BaseModsAdapter::<2>::new(&record).unwrap();
         let mod_state = std::iter::from_fn(|| {
-            scanner.next_modified_position([0f32; 4], &[]).unwrap()
+            scanner.next_modified_position([0f32; 4], &[], &[]).unwrap()
         })
         .find_map(
             |mod_state| {
@@ -670,7 +690,7 @@ mod base_mods_adapter_tests {
         assert!(!mod_state.inferred);
 
         let mod_state = std::iter::from_fn(|| {
-            scanner.next_modified_position([0f32; 4], &[]).unwrap()
+            scanner.next_modified_position([0f32; 4], &[], &[]).unwrap()
         })
         .find_map(
             |mod_state| {
@@ -686,7 +706,8 @@ mod base_mods_adapter_tests {
         assert!(!mod_state.inferred);
         assert!(mod_state.modified);
         assert_eq!(mod_state.mod_code, ModCodeRepr::Code('h'));
-        let mod_state = scanner.next_modified_position([0f32; 4], &[]).unwrap();
+        let mod_state =
+            scanner.next_modified_position([0f32; 4], &[], &[]).unwrap();
         assert!(mod_state.is_none());
     }
 
@@ -699,7 +720,7 @@ mod base_mods_adapter_tests {
         let thresholds = [0f32; 4];
         let mut scanner = BaseModsAdapter::<2>::new(&record).unwrap();
         let mod_state = std::iter::from_fn(|| {
-            scanner.next_modified_position(thresholds, &[]).unwrap()
+            scanner.next_modified_position(thresholds, &[], &[]).unwrap()
         })
         .find_map(
             |mod_state| {
@@ -718,7 +739,7 @@ mod base_mods_adapter_tests {
         assert_eq!(mod_state.mod_code, METHYL_CYTOSINE);
 
         let mod_state = std::iter::from_fn(|| {
-            scanner.next_modified_position(thresholds, &[]).unwrap()
+            scanner.next_modified_position(thresholds, &[], &[]).unwrap()
         })
         .find_map(
             |mod_state| {
@@ -737,7 +758,7 @@ mod base_mods_adapter_tests {
         assert_eq!(mod_state.mod_code, HYDROXY_METHYL_CYTOSINE);
 
         let mod_state = std::iter::from_fn(|| {
-            scanner.next_modified_position(thresholds, &[]).unwrap()
+            scanner.next_modified_position(thresholds, &[], &[]).unwrap()
         })
         .find_map(
             |mod_state| {
@@ -754,8 +775,10 @@ mod base_mods_adapter_tests {
         assert!(mod_state.modified);
         assert!(!mod_state.inferred);
         assert_eq!(mod_state.mod_code, METHYL_CYTOSINE);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 16);
         assert_eq!(mod_state.mod_qual, 255);
         assert!(!mod_state.modified);
@@ -770,58 +793,76 @@ mod base_mods_adapter_tests {
         let record = make_record(mm, &ml, seq, None, false);
         let thresholds = [0f32; 4];
         let mut scanner = BaseModsAdapter::<2>::new(&record).unwrap();
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 2);
         assert_eq!(mod_state.mod_qual, 255);
         assert!(!mod_state.modified);
         assert!(mod_state.inferred);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 5);
         assert_eq!(mod_state.mod_qual, 255);
         assert!(!mod_state.modified);
         assert!(mod_state.inferred);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 9);
         assert_eq!(mod_state.mod_qual, 200);
         assert!(mod_state.modified);
         assert!(!mod_state.inferred);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 10);
         assert_eq!(mod_state.mod_qual, 170);
         assert_eq!(mod_state.mod_code, HYDROXY_METHYL_CYTOSINE);
         assert!(mod_state.modified);
         assert!(!mod_state.inferred);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 13);
         assert_eq!(mod_state.mod_qual, 255);
         assert!(!mod_state.modified);
         assert!(mod_state.inferred);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 14);
         assert_eq!(mod_state.mod_qual, 160);
         assert_eq!(mod_state.mod_code, METHYL_CYTOSINE);
         assert!(mod_state.modified);
         assert!(!mod_state.inferred);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 16);
         assert_eq!(mod_state.mod_qual, 255);
         assert!(!mod_state.modified);
         assert!(mod_state.inferred);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 22);
         assert_eq!(mod_state.mod_qual, 255);
         assert!(!mod_state.modified);
         assert!(mod_state.inferred);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 23);
         assert_eq!(mod_state.mod_qual, 255);
         assert!(!mod_state.modified);
@@ -838,25 +879,33 @@ mod base_mods_adapter_tests {
         let thresholds = [0f32; 4];
         let mut scanner = BaseModsAdapter::<2>::new(&record).unwrap();
         assert_eq!(scanner.ml_pos, [2, 3]);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 0);
         assert!(!mod_state.modified);
         assert!(mod_state.inferred);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 2);
         assert!(!mod_state.modified);
         assert!(!mod_state.inferred);
         assert_eq!(mod_state.mod_qual, 255u8 - (100 + 25));
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 5);
         assert!(!mod_state.modified);
         assert!(!mod_state.inferred);
         assert_eq!(mod_state.mod_qual, 255u8 - (101 + 24));
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 6);
         assert!(!mod_state.modified);
         assert!(mod_state.inferred);
@@ -872,12 +921,12 @@ mod base_mods_adapter_tests {
         let record = make_record(mm, &ml, seq, None, true);
         let mut scanner = BaseModsAdapter::<2>::new(&record).unwrap();
         assert!(scanner
-            .next_modified_position(thresholds, &[])
+            .next_modified_position(thresholds, &[], &[])
             .unwrap()
             .is_none());
         let mut scanner = BaseModsAdapter::<2>::new(&record).unwrap();
         assert!(scanner
-            .next_modified_position(thresholds, &[])
+            .next_modified_position(thresholds, &[], &[])
             .unwrap()
             .is_none());
 
@@ -886,8 +935,10 @@ mod base_mods_adapter_tests {
         let ml = vec![];
         let record = make_record(mm, &ml, seq, None, false);
         let mut scanner = BaseModsAdapter::<2>::new(&record).unwrap();
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 4);
         assert!(!mod_state.modified);
         assert!(mod_state.inferred);
@@ -895,7 +946,7 @@ mod base_mods_adapter_tests {
         let record = make_record(mm, &ml, seq, None, true);
         let mut scanner = BaseModsAdapter::<2>::new(&record).unwrap();
         let mod_positions = std::iter::from_fn(|| {
-            scanner.next_modified_position(thresholds, &[]).unwrap()
+            scanner.next_modified_position(thresholds, &[], &[]).unwrap()
         })
         .map(|x| x.mod_position)
         .collect::<Vec<_>>();
@@ -910,40 +961,52 @@ mod base_mods_adapter_tests {
         let record = make_record(mm, &ml, seq, None, false);
         let mut scanner = BaseModsAdapter::<3>::new(&record).unwrap();
         let thresholds = [0f32; 4];
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 0);
         assert!(!mod_state.modified);
         assert!(mod_state.inferred);
         assert_eq!(mod_state.mod_code, ANY_CYTOSINE);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 1);
         assert!(!mod_state.modified);
         assert!(mod_state.inferred);
         assert_eq!(mod_state.mod_code, ANY_ADENINE);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 3);
         assert!(!mod_state.modified);
         assert!(mod_state.inferred);
         assert_eq!(mod_state.mod_code, ANY_CYTOSINE);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 4);
         assert!(!mod_state.modified);
         assert!(!mod_state.inferred);
         assert_eq!(mod_state.mod_code, ANY_ADENINE);
         assert_eq!(mod_state.mod_qual, 255u8 - 20);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 6);
         assert!(mod_state.modified);
         assert!(!mod_state.inferred);
         assert_eq!(mod_state.mod_code, METHYL_CYTOSINE);
         assert_eq!(mod_state.mod_qual, 200);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 8);
         assert!(mod_state.modified);
         assert!(!mod_state.inferred);
@@ -959,41 +1022,53 @@ mod base_mods_adapter_tests {
         let record = make_record(mm, &ml, seq, None, true);
         let mut scanner = BaseModsAdapter::<3>::new(&record).unwrap();
         let thresholds = [0f32; 4];
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 1);
         assert!(mod_state.modified);
         assert!(!mod_state.inferred);
         assert_eq!(mod_state.mod_code, SIX_METHYL_ADENINE);
         assert_eq!(mod_state.mod_qual, 250);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 3);
         assert!(mod_state.modified);
         assert!(!mod_state.inferred);
         assert_eq!(mod_state.mod_code, METHYL_CYTOSINE);
         assert_eq!(mod_state.mod_qual, 200);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 5);
         assert!(!mod_state.modified);
         assert!(!mod_state.inferred);
         assert_eq!(mod_state.mod_code, ANY_ADENINE);
         assert_eq!(mod_state.mod_qual, 235);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 6);
         assert!(!mod_state.modified);
         assert!(mod_state.inferred);
         assert_eq!(mod_state.mod_code, ANY_CYTOSINE);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 8);
         assert!(!mod_state.modified);
         assert!(mod_state.inferred);
         assert_eq!(mod_state.mod_code, ANY_ADENINE);
-        let mod_state =
-            scanner.next_modified_position(thresholds, &[]).unwrap().unwrap();
+        let mod_state = scanner
+            .next_modified_position(thresholds, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(mod_state.mod_position, 9);
         assert!(!mod_state.modified);
         assert!(mod_state.inferred);
@@ -1020,8 +1095,16 @@ mod base_mods_adapter_tests {
         let ml = vec![200, 10, 50, 170, 160, 20];
         let record = make_record(mm, &ml, seq, None, false);
         let mut scanner = BaseModsAdapter::<2>::new(&record).unwrap();
-        while let Some(probs) =
-            scanner.next_modified_position([0f32; 4], &[]).unwrap()
+        while let Some(probs) = scanner
+            .next_modified_position(
+                [0f32; 4],
+                &[],
+                &[
+                    (DnaBase::C, ModCodeRepr::Code('m')),
+                    (DnaBase::C, ModCodeRepr::Code('h')),
+                ],
+            )
+            .unwrap()
         {
             dbg!(probs);
         }

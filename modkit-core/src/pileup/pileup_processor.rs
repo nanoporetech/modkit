@@ -19,8 +19,8 @@ use crate::{
         MmTagInfo,
     },
     mod_base_code::{
-        index_for_code, DnaBase, ModCodeRepr, ANY_CYTOSINE,
-        HYDROXY_METHYL_CYTOSINE, METHYL_CYTOSINE, SIX_METHYL_ADENINE,
+        DnaBase, ModCodeRepr, ANY_CYTOSINE, HYDROXY_METHYL_CYTOSINE,
+        METHYL_CYTOSINE, SIX_METHYL_ADENINE,
     },
     motifs::motif_bed::MotifInfo,
     pileup::{
@@ -212,6 +212,7 @@ impl<
             let Ok(mut mod_state) = modbase_iter.next_modified_position(
                 self.filter_thresholds,
                 &self.mod_thresholds,
+                self.matrix.mod_codes(),
             ) else {
                 erred_records = erred_records.saturating_add(1);
                 continue 'records;
@@ -309,6 +310,7 @@ impl<
                             .next_modified_position(
                                 self.filter_thresholds,
                                 &self.mod_thresholds,
+                                self.matrix.mod_codes(),
                             )
                         {
                             mod_state = next_mod_state;
@@ -343,6 +345,7 @@ impl<
                             match modbase_iter.next_modified_position(
                                 self.filter_thresholds,
                                 &self.mod_thresholds,
+                                self.matrix.mod_codes(),
                             ) {
                                 Ok(Some(ms)) => {
                                     let pos = ms.mod_position;
@@ -1118,6 +1121,7 @@ pub(super) trait ACountsMatrix<T, const STRANDS: usize, const CHECK_DEPTH: bool>
     );
     fn stride(&self, dna_mod_option: DnaModOption) -> usize;
     fn strand_width(&self) -> usize;
+    fn mod_codes(&self) -> &[(DnaBase, ModCodeRepr)];
     fn inner(&self) -> &[u16];
     fn reached_max_depth(
         &self,
@@ -1337,6 +1341,10 @@ impl ACountsMatrix<DnaAllContext, 2, false> for CountsMatrix {
         self.strand_width
     }
 
+    fn mod_codes(&self) -> &[(DnaBase, ModCodeRepr)] {
+        &self.mod_codes
+    }
+
     #[inline]
     fn reached_max_depth(
         &self,
@@ -1518,6 +1526,10 @@ impl ACountsMatrix<DnaCytosineCombine, 2, false> for CountsMatrix {
 
     fn strand_width(&self) -> usize {
         self.strand_width
+    }
+
+    fn mod_codes(&self) -> &[(DnaBase, ModCodeRepr)] {
+        &self.mod_codes
     }
 
     fn reached_max_depth(
@@ -1751,6 +1763,10 @@ impl ACountsMatrix<DnaCpGCombineStrands, 1, false> for CountsMatrix {
         self.strand_width
     }
 
+    fn mod_codes(&self) -> &[(DnaBase, ModCodeRepr)] {
+        &self.mod_codes
+    }
+
     fn reached_max_depth(
         &self,
         _rpos: u32,
@@ -1970,6 +1986,10 @@ impl<const STRANDS: usize, const CHECK_DEPTH: bool>
         self.strand_width
     }
 
+    fn mod_codes(&self) -> &[(DnaBase, ModCodeRepr)] {
+        &self.mod_codes
+    }
+
     fn reached_max_depth(
         &self,
         rpos: u32,
@@ -2058,6 +2078,19 @@ impl<M> ProbsMatrix<M> {
         self.strand_width / ((2 * self.max_codes_per_base) + 3)
     }
 
+    fn index_for_code(
+        &self,
+        mod_code: ModCodeRepr,
+        primary_base: DnaBase,
+    ) -> usize {
+        self.mod_codes
+            .iter()
+            .filter(|(b, _)| *b == primary_base)
+            .enumerate()
+            .find_map(|(i, (_, c))| if *c == mod_code { Some(i) } else { None })
+            .unwrap()
+    }
+
     fn add_probs(&mut self, rpos: u32, reverse: bool, mod_state: ModState) {
         let terms_per_position = ((self.max_codes_per_base + 1) * 2) + 1;
         let probs_offset = (terms_per_position * (rpos as usize))
@@ -2088,7 +2121,8 @@ impl<M> ProbsMatrix<M> {
                 let kl = p * ratio.log2();
                 read_kl_term += kl;
                 if p > argmax_prob {
-                    wc = index_for_code(mod_code) + 1; // since 0 is unmodified
+                    wc = self.index_for_code(mod_code, mod_state.primary_base)
+                        + 1; // since 0 is unmodified
                     argmax_prob = p;
                 }
             }
@@ -2399,6 +2433,10 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
 
     fn inner(&self) -> &[u16] {
         todo!()
+    }
+
+    fn mod_codes(&self) -> &[(DnaBase, ModCodeRepr)] {
+        &self.mod_codes
     }
 }
 

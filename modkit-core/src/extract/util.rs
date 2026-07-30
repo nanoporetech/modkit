@@ -670,9 +670,11 @@ impl<const SIZE: usize> ReadModsStatsRecord<SIZE> {
         let mut adapter = BaseModsAdapter::<SIZE>::new(record)
             .map_err(|_| MkError::InvalidTags)?;
         loop {
-            match adapter
-                .next_modified_position(filter_thresholds, mod_thresholds)
-            {
+            match adapter.next_modified_position(
+                filter_thresholds,
+                mod_thresholds,
+                &[],
+            ) {
                 Ok(Some(mod_pos)) => {
                     let idx = mod_pos.primary_base as usize;
                     if mods_per_base[idx] > 0 {
