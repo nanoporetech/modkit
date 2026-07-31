@@ -48,7 +48,11 @@ impl<const SIZE: usize> ModPosProbs<SIZE> {
 }
 
 #[derive(Debug)]
-pub(crate) struct BaseModsAdapter<'a, const SIZE: usize = 16> {
+pub(crate) struct BaseModsAdapter<
+    'a,
+    const SIZE: usize,
+    const MODSCORE: bool = false,
+> {
     mm: &'a [u8],
     seq: bam::record::Seq<'a>,
     ml: AuxArray<'a, u8>,
@@ -66,7 +70,9 @@ pub(crate) struct BaseModsAdapter<'a, const SIZE: usize = 16> {
     left_to_right_seq_pos: usize,
 }
 
-impl<'a, const SIZE: usize> BaseModsAdapter<'a, SIZE> {
+impl<'a, const SIZE: usize, const MODSCORE: bool>
+    BaseModsAdapter<'a, SIZE, MODSCORE>
+{
     pub fn new(record: &'a bam::Record) -> anyhow::Result<Self> {
         let seq = record.seq();
         let mm = match record
@@ -285,36 +291,6 @@ impl<'a, const SIZE: usize> BaseModsAdapter<'a, SIZE> {
         (mod_pos, inferred)
     }
 
-    // pub fn next_modified_position_probs<const NMODS: usize>(
-    //     &mut self,
-    // ) -> MkResult<Option<ModPosProbs<NMODS>>> {
-    //     let (mod_pos, inferred) = self.next_modified_position_inner();
-    //     if let Some(mod_pos) = mod_pos {
-    //         let base = if self.reverse {
-    //             base_complement(self.seq[mod_pos])
-    //         } else {
-    //             self.seq[mod_pos]
-    //         };
-    //         let mut mod_pos_probs =
-    //             ModPosProbs::<NMODS>::new(base, mod_pos, inferred);
-    //         let mut j = 0usize;
-    //         for i in 0..self.n_codes {
-    //             if self.canonical_bases[i] == base
-    //                 && self.mm_next[i].map(|x| x == 0).unwrap_or(false)
-    //             {
-    //                 let q = self.ml.get(self.ml_pos[i]).unwrap();
-    //                 mod_pos_probs.mod_quals[j] = q;
-    //                 j += 1;
-    //             }
-    //         }
-    //         self.move_forward(mod_pos, base);
-
-    //         Ok(Some(mod_pos_probs))
-    //     } else {
-    //         Ok(None)
-    //     }
-    // }
-
     pub fn next_modified_position(
         &mut self,
         filter_thresholds: [f32; 4],
@@ -338,28 +314,30 @@ impl<'a, const SIZE: usize> BaseModsAdapter<'a, SIZE> {
                     && self.mm_next[i].map(|x| x == 0).unwrap_or(false)
                 {
                     let q = self.ml.get(self.ml_pos[i]).unwrap();
-                    let Some(j) = user_mod_codes
-                        .iter()
-                        .filter(|(b, _)| b.as_byte() == base)
-                        .enumerate()
-                        .find_map(|(idx, (_, x))| {
-                            if *x == self.mod_codes[i] {
-                                Some(idx)
-                            } else {
-                                None
-                            }
-                        })
-                    else {
-                        debug_once!(
-                            "unexpected mod code in read: {}",
-                            self.mod_codes[i]
-                        );
-                        return Err(MkError::UnexpectedModCode(
-                            self.mod_codes[i],
-                        ));
-                    };
-                    mod_quals[j] = q;
-                    mod_codes[j] = self.mod_codes[i];
+                    if MODSCORE {
+                        let Some(j) = user_mod_codes
+                            .iter()
+                            .filter(|(b, _)| b.as_byte() == base)
+                            .enumerate()
+                            .find_map(|(idx, (_, x))| {
+                                if *x == self.mod_codes[i] {
+                                    Some(idx)
+                                } else {
+                                    None
+                                }
+                            })
+                        else {
+                            debug_once!(
+                                "unexpected mod code in read: {}",
+                                self.mod_codes[i]
+                            );
+                            return Err(MkError::UnexpectedModCode(
+                                self.mod_codes[i],
+                            ));
+                        };
+                        mod_quals[j] = q;
+                        mod_codes[j] = self.mod_codes[i];
+                    }
                     if q > mod_qual {
                         mod_code = self.mod_codes[i];
                         mod_qual = q;
@@ -563,7 +541,7 @@ fn base_complement(base: u8) -> u8 {
 
 pub(crate) struct AlignedBaseModsIterator<'a> {
     aligned_pairs_iter: IterAlignedPairs,
-    modbase_iter: BaseModsAdapter<'a>,
+    modbase_iter: BaseModsAdapter<'a, 16, false>,
     mod_state: Option<ModState>,
 }
 

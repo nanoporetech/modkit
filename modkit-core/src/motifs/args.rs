@@ -1,4 +1,4 @@
-use clap::{arg, Args};
+use clap::Args;
 use std::path::PathBuf;
 
 #[derive(Args, Clone, Debug)]

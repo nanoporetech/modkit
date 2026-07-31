@@ -58,6 +58,7 @@ pub(super) struct DnaPileupWorker<
     M,
     const STRANDS: usize,
     const CHECK_DEPTH: bool,
+    const MODSCORE: bool = false,
 > {
     reader: bam::IndexedReader,
     phased: bool,
@@ -78,7 +79,8 @@ impl<
         M: ACountsMatrix<T, STRANDS, CHECK_DEPTH> + Sync + Send,
         const STRANDS: usize,
         const CHECK_DEPTH: bool,
-    > DnaPileupWorker<T, M, STRANDS, CHECK_DEPTH>
+        const MODSCORE: bool,
+    > DnaPileupWorker<T, M, STRANDS, CHECK_DEPTH, MODSCORE>
 {
     pub(crate) fn new(
         bam_fp: &PathBuf,
@@ -140,7 +142,8 @@ impl<
         M: ACountsMatrix<T, STRANDS, CHECK_DEPTH> + Sync + Send,
         const STRANDS: usize,
         const CHECK_DEPTH: bool,
-    > PileupWorker for DnaPileupWorker<T, M, STRANDS, CHECK_DEPTH>
+        const MODSCORE: bool,
+    > PileupWorker for DnaPileupWorker<T, M, STRANDS, CHECK_DEPTH, MODSCORE>
 {
     fn process(
         &mut self,
@@ -203,7 +206,8 @@ impl<
 
             let reverse = record.is_reverse();
             let read_length = record.seq_len();
-            let Ok(mut modbase_iter) = BaseModsAdapter::<16>::new(&record)
+            let Ok(mut modbase_iter) =
+                BaseModsAdapter::<16, MODSCORE>::new(&record)
             else {
                 erred_records = erred_records.saturating_add(1);
                 continue 'records;
@@ -2343,7 +2347,6 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
     ) {
         self.counts_matrix
             .incr_diff_call(rpos, base, ref_base, reverse, haplotype);
-        todo!()
     }
 
     fn stride(&self, dna_mod_option: DnaModOption) -> usize {
@@ -2351,7 +2354,7 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
     }
 
     fn strand_width(&self) -> usize {
-        todo!()
+        self.strand_width
     }
 
     fn reached_max_depth(

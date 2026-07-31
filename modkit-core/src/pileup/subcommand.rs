@@ -1477,6 +1477,7 @@ impl ModBamPileup {
                                 ProbsMatrix<CountsMatrix>,
                                 2,
                                 true,
+                                true,
                             >::new(
                                 &in_bam_fp,
                                 ref_fasta,

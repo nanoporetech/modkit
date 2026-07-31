@@ -667,7 +667,7 @@ impl<const SIZE: usize> ReadModsStatsRecord<SIZE> {
         let read_id = get_query_name_string(record)?;
         let ref_start = record.reference_start();
         let chrom_id = record.tid();
-        let mut adapter = BaseModsAdapter::<SIZE>::new(record)
+        let mut adapter = BaseModsAdapter::<SIZE, false>::new(record)
             .map_err(|_| MkError::InvalidTags)?;
         loop {
             match adapter.next_modified_position(
