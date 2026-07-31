@@ -2077,6 +2077,7 @@ impl<M> ProbsMatrix<M> {
         x
     }
 
+    #[inline]
     fn calc_width(&self) -> usize {
         assert!(self.max_codes_per_base > 0);
         self.strand_width / ((2 * self.max_codes_per_base) + 3)
@@ -2100,7 +2101,7 @@ impl<M> ProbsMatrix<M> {
         let probs_offset = (terms_per_position * (rpos as usize))
             + (self.strand_width * reverse as usize);
         let feature_count_idx =
-            rpos as usize + (self.strand_width * reverse as usize);
+            rpos as usize + (self.calc_width() * reverse as usize);
 
         assert!(feature_count_idx <= self.n_mods_per_position.len());
         assert!(probs_offset <= self.probs.len());
@@ -2178,7 +2179,13 @@ impl<M> ProbsMatrix<M> {
         reverse: bool,
         reference_base: DnaBase,
     ) {
-        let offset = rpos as usize + (self.strand_width * reverse as usize);
+        let offset = rpos as usize + (self.calc_width() * reverse as usize);
+        assert!(
+            offset < self.n_mods_per_position.len(),
+            "rpos={rpos},reverse={reverse},reference_base={reference_base},\
+             offset={offset},strand_width={}",
+            self.strand_width
+        );
         if self.n_mods_per_position[offset] == SmallValue::Unset {
             assert!(self.n_mods_per_base[reference_base as usize] > 0);
             self.n_mods_per_position
@@ -2194,7 +2201,7 @@ impl<M> ProbsMatrix<M> {
     }
 
     fn incr_num_reads(&mut self, rpos: u32, reverse: bool) {
-        let offset = rpos as usize + (self.strand_width * reverse as usize);
+        let offset = rpos as usize + (self.calc_width() * reverse as usize);
         self.num_reads[offset] = self.num_reads[offset].saturating_add(1);
         debug_assert!(self.num_reads[offset] > 0);
     }
