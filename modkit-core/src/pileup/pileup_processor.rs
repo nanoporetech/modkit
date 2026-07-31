@@ -2073,7 +2073,6 @@ impl<M> ProbsMatrix<M> {
         // per class evidence and marginal logprob and total evidence
 
         let x = (terms_per_position * 2 + 1) * width;
-        debug!("calc_strand_width: width={width}, strand_width={x}");
         x
     }
 
@@ -2115,7 +2114,6 @@ impl<M> ProbsMatrix<M> {
         let mut argmax_prob = f32::MIN;
         let mut canonical_qual = 255u8;
         let mut read_kl_term = 0f32;
-        debug!("rpos={rpos},mod_state={mod_state:?},mod_count={mod_count}");
         if !mod_state.inferred {
             for i in 0..mod_count {
                 let mod_code = mod_state.mod_codes[i];
@@ -2153,11 +2151,6 @@ impl<M> ProbsMatrix<M> {
         self.probs[idx_logprob] += wc_one_minus_logprob;
         // total evidence, index is 0
         self.probs[probs_offset] += read_kl_term;
-        debug!(
-            "rpos={rpos},read_kl_term={read_kl_term},\
-             wc_one_minus_logprob={wc_one_minus_logprob},total_evidence={}",
-            self.probs[probs_offset]
-        );
     }
 
     // fn calc_scores()
@@ -2195,7 +2188,6 @@ impl<M> ProbsMatrix<M> {
                 )
                 .unwrap();
             let xx = self.n_mods_per_position.get(offset).unwrap();
-            debug!("set num mods for {reference_base} to {xx:?} at {offset}");
             assert!(self.n_mods_per_position[offset] != SmallValue::Unset);
         }
     }
@@ -2231,7 +2223,6 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
             codes_per_base.get(&DnaBase::G).copied().unwrap_or(0usize),
             codes_per_base.get(&DnaBase::T).copied().unwrap_or(0usize),
         ];
-        debug!("mod_codes={mod_codes:?}");
         for x in n_classes.iter() {
             assert!(*x <= 4);
         }
@@ -2684,7 +2675,6 @@ impl<'a, I: Iterator<Item = PileupFeatureCounts2>> AddsModScores<'a, I> {
             curr_idx: 0,
             start_pos,
         };
-        debug!("new: feature_counts.len()={}", feature_counts.len());
         if !feature_counts.is_empty() {
             this.set_state(this.curr_idx);
         }
@@ -2714,7 +2704,6 @@ impl<'a, I: Iterator<Item = PileupFeatureCounts2>> AddsModScores<'a, I> {
 
         let total_evidence = self.scores[probs_offset].to_f32() + 1e-30f32;
         let num_reads = self.num_reads[feature_count_idx] as f32;
-        debug!("num_reads={num_reads},offset={probs_offset}");
         for k in 0..n_classes {
             assert!(k < 4);
             let evidence = self.scores[probs_offset + 1 + k].to_f32();
@@ -2724,12 +2713,12 @@ impl<'a, I: Iterator<Item = PileupFeatureCounts2>> AddsModScores<'a, I> {
             let exp = (logsum_prob / num_reads)
                 * (1f32 + 10f32.powf(2f32 * (stioch - 1f32)));
             let score = 1f32 - 10f32.powf(exp);
-            debug!(
-                "score={score},evidence={evidence}, \
-                 logsum_prob={logsum_prob}, total_evidence={total_evidence}, \
-                 exp={exp}, num_reads={num_reads}, mod_count={mod_count}, \
-                 n_classes={n_classes},k={k}"
-            );
+            // debug!(
+            //     "score={score},evidence={evidence}, \
+            //      logsum_prob={logsum_prob}, total_evidence={total_evidence},
+            // \      exp={exp}, num_reads={num_reads},
+            // mod_count={mod_count}, \      n_classes={n_classes},
+            // k={k}" );
             assert!(
                 !score.is_nan(),
                 "NaN score. evidence={evidence}, logsum_prob={logsum_prob}, \
@@ -2738,7 +2727,6 @@ impl<'a, I: Iterator<Item = PileupFeatureCounts2>> AddsModScores<'a, I> {
                  n_classes={n_classes},k={k}"
             );
             let score = Self::score_bin(score);
-            debug!("pos={},k={k},score={score}", self.curr_idx);
             self.mod_scores[k] = score;
         }
     }
@@ -2799,7 +2787,6 @@ impl<'a, I: Iterator<Item = PileupFeatureCounts2>> Iterator
         } else {
             let score = self.get_mod_score();
             pfc.score = score;
-            debug!("set score! {score} mod={}", self.curr_mod);
             self.curr_mod += 1;
             return Some(pfc);
         }
