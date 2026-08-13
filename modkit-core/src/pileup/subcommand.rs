@@ -38,7 +38,7 @@ use crate::pileup::duplex::{process_region_duplex_batch, DuplexModBasePileup};
 use crate::pileup::pileup_processor::{
     CountsMatrix, DnaAllContext, DnaCpGCombineStrands, DnaCytosineCombine,
     DnaModOption, DnaPileupWorker, Dynamic, DynamicModScore,
-    GenericPileupWorker, PileupWorker, ProbsMatrix, DNA_BASES_CYTOSINE_FIRST,
+    GenericPileupWorker, KlScoreMatrix, PileupWorker, DNA_BASES_CYTOSINE_FIRST,
 };
 use crate::pileup::{ModBasePileup2, PileupNumericOptions};
 use crate::position_filter::StrandedPositionFilter;
@@ -1474,7 +1474,7 @@ impl ModBamPileup {
                             });
                             let worker = DnaPileupWorker::<
                                 DynamicModScore,
-                                ProbsMatrix<CountsMatrix>,
+                                KlScoreMatrix<CountsMatrix>,
                                 2,
                                 true,
                                 true,

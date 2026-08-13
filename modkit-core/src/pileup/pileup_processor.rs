@@ -2054,7 +2054,7 @@ impl<const STRANDS: usize, const CHECK_DEPTH: bool>
     }
 }
 
-pub(crate) struct ProbsMatrix<M> {
+pub(crate) struct KlScoreMatrix<M> {
     counts_matrix: M,
     /// per position (total_evidence, per_class_evidence,
     /// per_class_marginal_logprob)
@@ -2067,7 +2067,7 @@ pub(crate) struct ProbsMatrix<M> {
     max_codes_per_base: usize,
 }
 
-impl<M> ProbsMatrix<M> {
+impl<M> KlScoreMatrix<M> {
     fn calc_strand_width(width: usize, max_codes_per_base: usize) -> usize {
         let terms_per_position = max_codes_per_base + 1usize;
         // per class evidence and marginal logprob and total evidence
@@ -2200,7 +2200,7 @@ impl<M> ProbsMatrix<M> {
 }
 
 impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
-    for ProbsMatrix<M>
+    for KlScoreMatrix<M>
 {
     fn new(
         width: usize,
@@ -2393,7 +2393,7 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
             '+',
             &self.mod_codes,
         );
-        let pos_scored = AddsModScores::new(
+        let pos_scored = AddsKlModScores::new(
             start_pos,
             self.max_codes_per_base,
             &self.probs[..self.strand_width],
@@ -2407,7 +2407,7 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
             '-',
             &self.mod_codes,
         );
-        let neg_scored = AddsModScores::new(
+        let neg_scored = AddsKlModScores::new(
             start_pos,
             self.max_codes_per_base,
             &self.probs[self.strand_width..],
@@ -2641,7 +2641,7 @@ fn calc_offset_dyn<const STRANDS: usize>(
     }
 }
 
-struct AddsModScores<'a, I> {
+struct AddsKlModScores<'a, I> {
     scores: &'a [half::f16],
     feature_counts: SmallNumbersSlice<'a>,
     num_reads: &'a [u16],
@@ -2654,7 +2654,7 @@ struct AddsModScores<'a, I> {
     max_codes_per_base: usize,
 }
 
-impl<'a, I: Iterator<Item = PileupFeatureCounts2>> AddsModScores<'a, I> {
+impl<'a, I: Iterator<Item = PileupFeatureCounts2>> AddsKlModScores<'a, I> {
     fn new(
         start_pos: u32,
         max_codes_per_base: usize,
@@ -2763,7 +2763,7 @@ impl<'a, I: Iterator<Item = PileupFeatureCounts2>> AddsModScores<'a, I> {
 }
 
 impl<'a, I: Iterator<Item = PileupFeatureCounts2>> Iterator
-    for AddsModScores<'a, I>
+    for AddsKlModScores<'a, I>
 {
     type Item = PileupFeatureCounts2;
 

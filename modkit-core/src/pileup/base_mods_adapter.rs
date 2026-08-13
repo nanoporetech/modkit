@@ -330,29 +330,6 @@ impl<'a, const SIZE: usize, const MODSCORE: bool>
                             mod_quals[j] = q;
                             mod_codes[j] = self.mod_codes[i];
                         }
-                        // let Some(j) = user_mod_codes
-                        //     .iter()
-                        //     .filter(|(b, _)| b.as_byte() == base)
-                        //     .enumerate()
-                        //     .find_map(|(idx, (_, x))| {
-                        //         if *x == self.mod_codes[i] {
-                        //             Some(idx)
-                        //         } else {
-                        //             None
-                        //         }
-                        //     })
-                        // else {
-                        //     debug_once!(
-                        //         "unexpected mod code in read: {} for base
-                        // {}",         self.
-                        // mod_codes[i],         base as
-                        // char     );
-                        //     return Err(MkError::UnexpectedModCode(
-                        //         self.mod_codes[i],
-                        //     ));
-                        // };
-                        // mod_quals[j] = q;
-                        // mod_codes[j] = self.mod_codes[i];
                     }
                     if q > mod_qual {
                         mod_code = self.mod_codes[i];
