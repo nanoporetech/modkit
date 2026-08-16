@@ -7,7 +7,6 @@ use anyhow::{anyhow, bail};
 use bitvec::slice::BitSlice;
 use common_macros::hash_map;
 use itertools::Itertools;
-use log::debug;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::BitOrAssign;
 
@@ -989,6 +988,7 @@ pub(super) struct DnaCytosineCombine {}
 pub(super) struct DnaCpGCombineStrands {}
 pub(super) struct Dynamic {}
 pub(super) struct DynamicModScore {}
+pub(super) struct BayesModScore {}
 
 pub(super) const DNA_N_FEATURES: usize = 10usize;
 // G | T counts are offset 0
@@ -2071,9 +2071,7 @@ impl<M> KlScoreMatrix<M> {
     fn calc_strand_width(width: usize, max_codes_per_base: usize) -> usize {
         let terms_per_position = max_codes_per_base + 1usize;
         // per class evidence and marginal logprob and total evidence
-
-        let x = (terms_per_position * 2 + 1) * width;
-        x
+        (terms_per_position * 2 + 1) * width
     }
 
     #[inline]
@@ -2153,19 +2151,6 @@ impl<M> KlScoreMatrix<M> {
         self.probs[probs_offset] += read_kl_term;
     }
 
-    // fn calc_scores()
-
-    // fn add_modscore<'a, I: Iterator<Item = PileupFeatureCounts2> + 'a>(
-    //     &self,
-    //     sl: &'a [half::f16],
-    //     feature_counts: SmallNumbersSlice<'a>,
-    //     num_reads: &'a [u16],
-    //     pfcs: I,
-    // ) -> impl Iterator<Item = PileupFeatureCounts2> + 'a {
-    //     // let terms_per_position = self.max_codes_per_base + 1usize;
-    //     AddsModScores::new(sl, feature_counts, num_reads, pfcs)
-    // }
-
     fn set_feature_count(
         &mut self,
         rpos: u32,
@@ -2187,7 +2172,7 @@ impl<M> KlScoreMatrix<M> {
                     self.n_mods_per_base[reference_base as usize] as u8,
                 )
                 .unwrap();
-            let xx = self.n_mods_per_position.get(offset).unwrap();
+            // let xx = self.n_mods_per_position.get(offset).unwrap();
             assert!(self.n_mods_per_position[offset] != SmallValue::Unset);
         }
     }
@@ -2283,10 +2268,10 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
         reverse: bool,
         haplotype: u8,
     ) {
-        let base = mod_state.primary_base;
-        if base != reference_base {
-            return;
-        }
+        // let base = mod_state.primary_base;
+        // if base != reference_base {
+        //     return;
+        // }
         self.counts_matrix.incr_canonical_count(
             rpos,
             mod_state,
@@ -2803,6 +2788,415 @@ impl<'a, I: Iterator<Item = PileupFeatureCounts2>> Iterator
         //     self.curr_mod += 1;
         //     Some(pfc)
         // }
+    }
+}
+
+type CodePosQual = (ModCodeRepr, u32, u8);
+type PosQual = (u32, u8);
+
+pub(crate) struct BayesScoreMatrix<M> {
+    counts_matrix: M,
+    n_mods_per_base: [usize; 4],
+    pos_strand_probs: Vec<CodePosQual>,
+    neg_strand_probs: Vec<CodePosQual>,
+    pos_unmod_probs: Vec<PosQual>,
+    neg_unmod_probs: Vec<PosQual>,
+}
+
+impl<M> BayesScoreMatrix<M> {
+    fn update_probs(
+        &mut self,
+        reference_base: DnaBase,
+        reverse: bool,
+        rpos: u32,
+        mod_state: ModState,
+    ) {
+        let arr = if reverse {
+            &mut self.neg_strand_probs
+        } else {
+            &mut self.pos_strand_probs
+        };
+        let unmod_arr = if reverse {
+            &mut self.neg_unmod_probs
+        } else {
+            &mut self.pos_unmod_probs
+        };
+
+        let n_mod_codes = self.n_mods_per_base[reference_base as usize];
+        assert!(n_mod_codes <= 4);
+        let mut unmod_qual = 255u8;
+        for idx in 0..n_mod_codes {
+            let elem =
+                (mod_state.mod_codes[idx], rpos, mod_state.mod_quals[idx]);
+            unmod_qual = unmod_qual.saturating_sub(elem.2);
+            arr.push(elem);
+        }
+        unmod_arr.push((rpos, unmod_qual));
+    }
+}
+
+impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<BayesModScore, 2, true>
+    for BayesScoreMatrix<M>
+{
+    fn new(
+        width: usize,
+        _phased: bool,
+        mod_codes: Vec<(DnaBase, ModCodeRepr)>,
+        motif_offset: u32,
+        max_depth: u16,
+    ) -> Self {
+        let codes_per_base =
+            mod_codes.iter().fold(HashMap::new(), |mut agg, (base, _code)| {
+                agg.entry(*base)
+                    .and_modify(|x| *x = *x + 1usize)
+                    .or_insert(1usize);
+                agg
+            });
+        let n_mods_per_base = [
+            codes_per_base.get(&DnaBase::A).copied().unwrap_or(0usize),
+            codes_per_base.get(&DnaBase::C).copied().unwrap_or(0usize),
+            codes_per_base.get(&DnaBase::G).copied().unwrap_or(0usize),
+            codes_per_base.get(&DnaBase::T).copied().unwrap_or(0usize),
+        ];
+        for x in n_mods_per_base.iter() {
+            assert!(*x <= 4);
+        }
+        let counts_matrix =
+            M::new(width, false, mod_codes.clone(), motif_offset, max_depth);
+
+        Self {
+            counts_matrix,
+            pos_strand_probs: Vec::with_capacity(width * 30),
+            neg_strand_probs: Vec::with_capacity(width * 30),
+            n_mods_per_base,
+            pos_unmod_probs: Vec::with_capacity(width * 30),
+            neg_unmod_probs: Vec::with_capacity(width * 30),
+        }
+    }
+
+    fn reset(&mut self, width: usize, _phased: bool) {
+        self.counts_matrix.reset(width, false);
+        // reset all parts
+        self.pos_strand_probs.clear();
+        self.neg_strand_probs.clear();
+    }
+
+    fn incr_delete(&mut self, rpos: u32, reverse: bool, haplotype: u8) {
+        self.counts_matrix.incr_delete(rpos, reverse, haplotype);
+    }
+
+    fn incr_canonical_count(
+        &mut self,
+        rpos: u32,
+        mod_state: ModState,
+        reference_base: DnaBase,
+        reverse: bool,
+        haplotype: u8,
+    ) {
+        // let base = mod_state.primary_base;
+        // if base != reference_base {
+        //     return;
+        // }
+        self.counts_matrix.incr_canonical_count(
+            rpos,
+            mod_state,
+            reference_base,
+            reverse,
+            haplotype,
+        );
+        self.update_probs(reference_base, reverse, rpos, mod_state);
+    }
+
+    fn incr_modified_count(
+        &mut self,
+        rpos: u32,
+        mod_state: ModState,
+        reverse: bool,
+        haplotype: u8,
+        combine_mods: bool,
+    ) {
+        self.counts_matrix.incr_modified_count(
+            rpos,
+            mod_state,
+            reverse,
+            haplotype,
+            combine_mods,
+        );
+        self.update_probs(mod_state.primary_base, reverse, rpos, mod_state);
+    }
+
+    fn incr_filtered_count(
+        &mut self,
+        rpos: u32,
+        canonical_base: DnaBase,
+        reverse: bool,
+        haplotype: u8,
+    ) {
+        unreachable!("should not be allowed to use filtering with Bayes Score")
+    }
+
+    fn incr_diff_call(
+        &mut self,
+        rpos: u32,
+        base: DnaBase,
+        ref_base: DnaBase,
+        reverse: bool,
+        haplotype: u8,
+    ) {
+        self.counts_matrix
+            .incr_diff_call(rpos, base, ref_base, reverse, haplotype);
+    }
+
+    fn stride(&self, dna_mod_option: DnaModOption) -> usize {
+        todo!()
+    }
+
+    fn strand_width(&self) -> usize {
+        todo!()
+    }
+
+    fn mod_codes(&self) -> &[(DnaBase, ModCodeRepr)] {
+        self.counts_matrix.mod_codes()
+    }
+
+    fn inner(&self) -> &[u16] {
+        todo!()
+    }
+
+    fn reached_max_depth(
+        &self,
+        rpos: u32,
+        reverse: bool,
+        haplotype: u8,
+    ) -> bool {
+        self.counts_matrix.reached_max_depth(rpos, reverse, haplotype)
+    }
+
+    fn decode(
+        &self,
+        start_pos: u32,
+        _mod_code_op: DnaModOption,
+        _phased: bool,
+    ) -> Vec<PileupFeatureCounts2> {
+        let pos_counts =
+            &self.counts_matrix.inner()[0..(self.counts_matrix.strand_width())];
+        let pos_pfcs = slice_to_counts_dynamic(
+            pos_counts,
+            start_pos,
+            '+',
+            self.counts_matrix.mod_codes(),
+        );
+        let pos_mod_quals_sorted = self.pos_strand_probs.iter().sorted_by(
+            |(a_code, a_pos, _), (b_code, b_pos, _)| {
+                if a_pos == b_pos {
+                    a_code.cmp(b_code)
+                } else {
+                    a_pos.cmp(b_pos)
+                }
+            },
+        );
+        let pos_unmod_quals_sorted =
+            self.pos_unmod_probs.iter().sorted_by(|(a, _), (b, _)| a.cmp(b));
+
+        let pos_strand_scored = BayesScoreAdder::new(
+            pos_pfcs,
+            pos_mod_quals_sorted,
+            pos_unmod_quals_sorted,
+            start_pos,
+        );
+        let neg_counts =
+            &self.counts_matrix.inner()[self.counts_matrix.strand_width()
+                ..(self.counts_matrix.strand_width() * 2)];
+        let neg_pfcs = slice_to_counts_dynamic(
+            neg_counts,
+            start_pos,
+            '-',
+            self.counts_matrix.mod_codes(),
+        );
+        let neg_probs_sorted = self.neg_strand_probs.iter().sorted_by(
+            |(a_code, a_pos, _), (b_code, b_pos, _)| {
+                if a_pos == b_pos {
+                    a_code.cmp(b_code)
+                } else {
+                    a_pos.cmp(b_pos)
+                }
+            },
+        );
+        let neg_unmod_quals_sorted =
+            self.neg_unmod_probs.iter().sorted_by(|(a, _), (b, _)| a.cmp(b));
+        let neg_strand_scored = BayesScoreAdder::new(
+            neg_pfcs,
+            neg_probs_sorted,
+            neg_unmod_quals_sorted,
+            start_pos,
+        );
+        pos_strand_scored
+            .into_iter()
+            .zip(neg_strand_scored.into_iter())
+            .flat_map(|(p, n)| [p, n])
+            .collect()
+    }
+
+    fn decode_inner(
+        &self,
+        start_pos: u32,
+        mod_code_op: DnaModOption,
+        pos_range: Range<usize>,
+        neg_range: Range<usize>,
+    ) -> Vec<PileupFeatureCounts2> {
+        todo!()
+    }
+}
+
+struct BayesScoreAdder<I, C, U> {
+    pfcs: I,
+    mod_quals: C,
+    unmod_quals: U,
+    start_pos: u32,
+    mod_scores: [u16; 4],
+    current_mod_score_idx: usize,
+    mods_at_curent_pos: usize,
+    next_pos_qual: Option<PosQual>,
+    next_code_pos_qual: Option<CodePosQual>,
+}
+
+impl<
+        'a,
+        I: Iterator<Item = PileupFeatureCounts2>,
+        C: Iterator<Item = &'a CodePosQual>,
+        U: Iterator<Item = &'a PosQual>,
+    > BayesScoreAdder<I, C, U>
+{
+    fn new(pfcs: I, mod_quals: C, unmod_quals: U, start_pos: u32) -> Self {
+        // Self { pfcs, probs, start_pos, quals: [0u16; 256] }
+        todo!()
+    }
+
+    fn set_state(&mut self) {
+        let (pos, unmod_qual) = self.next_pos_qual.unwrap();
+        let (mod_code, mod_pos, mod_qual) = self.next_code_pos_qual.unwrap();
+        assert_eq!(pos, mod_pos);
+        let mut total_reads = 0usize;
+        let mut all_quals = [0u16; 256];
+        let mut mod_quals = [0u8; 256 * 4]; // max allowed 4 mods
+        let mut mod_no = 0usize;
+        let mut curr_mod_code = mod_code;
+
+        all_quals[unmod_qual as usize] =
+            all_quals[unmod_qual as usize].saturating_add(1);
+        total_reads = total_reads.saturating_add(1);
+        let idx = mod_qual as usize;
+        assert!(idx < mod_quals.len());
+        mod_quals[idx] = mod_quals[idx].saturating_add(1);
+
+        loop {
+            let Some((p, q)) = self.unmod_quals.next().copied() else {
+                break;
+            };
+
+            if p == pos {
+                all_quals[q as usize] = all_quals[q as usize].saturating_add(1);
+                total_reads = total_reads.saturating_add(1);
+            } else {
+                self.next_pos_qual = Some((p, q));
+                break;
+            }
+        }
+
+        loop {
+            let Some((c, p, q)) = self.mod_quals.next().copied() else {
+                break;
+            };
+            if p == pos {
+                if c == curr_mod_code {
+                    let idx = (256 * mod_no) + q as usize;
+                    assert!(idx < mod_quals.len());
+                    mod_quals[idx] = mod_quals[idx].saturating_add(1);
+                } else {
+                    mod_no += 1;
+                    curr_mod_code = c;
+                    let idx = (256 * mod_no) + q as usize;
+                    assert!(idx < mod_quals.len());
+                    mod_quals[idx] = mod_quals[idx].saturating_add(1);
+                }
+            } else {
+                self.next_code_pos_qual = Some((c, p, q));
+                break;
+            }
+        }
+
+        todo!()
+    }
+
+    fn get_next_score(&mut self) -> u16 {
+        if self.current_mod_score_idx >= self.mods_at_curent_pos {
+            self.set_state();
+        }
+        self.mod_scores[self.current_mod_score_idx]
+    }
+}
+
+impl<
+        'a,
+        I: Iterator<Item = PileupFeatureCounts2>,
+        C: Iterator<Item = &'a CodePosQual>,
+        U: Iterator<Item = &'a PosQual>,
+    > Iterator for BayesScoreAdder<I, C, U>
+{
+    type Item = PileupFeatureCounts2;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut pfc = self.pfcs.next()?;
+        if pfc.is_valid() {
+            let score = self.get_next_score();
+            pfc.score = score;
+            Some(pfc)
+        } else {
+            Some(pfc)
+        }
+    }
+}
+
+struct QualToProbIter<'a> {
+    quals: &'a [u16],
+    curr_index: usize,
+    size: usize,
+    curr_count: u16,
+}
+
+impl<'a> QualToProbIter<'a> {
+    fn new(quals: &'a [u16]) -> Self {
+        assert!(!quals.is_empty());
+        let start_count = quals[0];
+        Self {
+            quals,
+            curr_count: start_count,
+            curr_index: 0usize,
+            size: quals.len(),
+        }
+    }
+}
+
+impl<'a> Iterator for QualToProbIter<'a> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.curr_index >= self.size {
+            None
+        } else {
+            if self.curr_count > 0u16 {
+                let prob = qual_to_prob(self.curr_index);
+                self.curr_count = self.curr_count.saturating_sub(1);
+                Some(prob)
+            } else {
+                assert_eq!(self.curr_count, 0u16);
+                self.curr_index = self.curr_index.saturating_add(1);
+                if self.curr_index < self.quals.len() {
+                    self.curr_count = self.quals[self.curr_index]
+                }
+                self.next()
+            }
+        }
     }
 }
 

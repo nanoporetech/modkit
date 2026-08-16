@@ -1,7 +1,6 @@
 use anyhow::{anyhow, bail};
 use bitvec::{order::Lsb0, view::BitView};
 use derive_new::new;
-use log_once::debug_once;
 use memchr::{memchr, memchr_iter};
 use rust_htslib::bam::{
     self,
@@ -10,7 +9,7 @@ use rust_htslib::bam::{
 };
 
 use crate::{
-    errs::{MkError, MkResult},
+    errs::MkResult,
     mod_base_code::{DnaBase, ModCodeRepr},
     util::qual_to_prob,
 };

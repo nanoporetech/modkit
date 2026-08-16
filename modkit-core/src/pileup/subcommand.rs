@@ -27,7 +27,7 @@ use crate::fasta::MotifLocationsLookup;
 use crate::interval_chunks::{
     ChromCoordinatesFeeder, ReferenceIntervalBatchesFeeder, TotalLength,
 };
-use crate::mod_bam::{CollapseMethod, EdgeFilter};
+use crate::mod_bam::{prob_to_qual, CollapseMethod, EdgeFilter};
 use crate::mod_base_code::{
     DnaBase, ModCodeRepr, ModifiedBasesOptions, ANY_ADENINE, ANY_CYTOSINE,
     ANY_GUANINE, ANY_THYMINE, METHYL_CYTOSINE, SIX_METHYL_ADENINE,
@@ -36,9 +36,10 @@ use crate::motifs::motif_bed::{MotifInfo, RegexMotif};
 use crate::pileup::bedrmod::BedRModArgs;
 use crate::pileup::duplex::{process_region_duplex_batch, DuplexModBasePileup};
 use crate::pileup::pileup_processor::{
-    CountsMatrix, DnaAllContext, DnaCpGCombineStrands, DnaCytosineCombine,
-    DnaModOption, DnaPileupWorker, Dynamic, DynamicModScore,
-    GenericPileupWorker, KlScoreMatrix, PileupWorker, DNA_BASES_CYTOSINE_FIRST,
+    BayesModScore, BayesScoreMatrix, CountsMatrix, DnaAllContext,
+    DnaCpGCombineStrands, DnaCytosineCombine, DnaModOption, DnaPileupWorker,
+    Dynamic, DynamicModScore, GenericPileupWorker, KlScoreMatrix, PileupWorker,
+    DNA_BASES_CYTOSINE_FIRST,
 };
 use crate::pileup::{ModBasePileup2, PileupNumericOptions};
 use crate::position_filter::StrandedPositionFilter;
@@ -490,7 +491,7 @@ impl ModBamPileup {
         let simple_mod_choices = modified_bases
             .iter()
             .sorted_by_key(|(b, _)| *b)
-            .group_by(|(b, _)| *b)
+            .chunk_by(|(b, _)| *b)
             .into_iter()
             .all(|(base, it)| match base {
                 DnaBase::A => {
@@ -521,7 +522,7 @@ impl ModBamPileup {
         modified_bases: &[(DnaBase, ModCodeRepr)],
         combine_mods: bool,
     ) -> anyhow::Result<()> {
-        for (base, codes) in &modified_bases.iter().group_by(|(x, _)| *x) {
+        for (base, codes) in &modified_bases.iter().chunk_by(|(x, _)| *x) {
             let has_anymod_code =
                 codes.collect_vec().iter().any(|(_, x)| match base {
                     DnaBase::A => *x == ANY_ADENINE,
@@ -1466,33 +1467,63 @@ impl ModBamPileup {
                         workers.push(Box::new(worker))
                     } else {
                         if self.bedrmodargs.enabled() {
-                            master_progress.suspend(|| {
-                                info_once!(
-                                    "enabling modscore calculation with \
-                                     bedRMod option"
-                                )
-                            });
-                            let worker = DnaPileupWorker::<
-                                DynamicModScore,
-                                KlScoreMatrix<CountsMatrix>,
-                                2,
-                                true,
-                                true,
-                            >::new(
-                                &in_bam_fp,
-                                ref_fasta,
-                                false,
-                                base_thresholds,
-                                motif_bases,
-                                dna_mod_option,
-                                self.allow_non_primary,
-                                mod_codes.clone(),
-                                per_mod_thresholds.clone(),
-                                edge_filter.as_ref(),
-                                0,
-                                self.max_depth,
-                            )?;
-                            workers.push(Box::new(worker))
+                            if self.bedrmodargs.bayes_score {
+                                master_progress.suspend(|| {
+                                    info_once!(
+                                        "enabling Bayes modscore calculation \
+                                         with bedRMod option"
+                                    )
+                                });
+                                let worker = DnaPileupWorker::<
+                                    BayesModScore,
+                                    BayesScoreMatrix<CountsMatrix>,
+                                    2,
+                                    true,
+                                    true,
+                                >::new(
+                                    &in_bam_fp,
+                                    ref_fasta,
+                                    false,
+                                    base_thresholds,
+                                    motif_bases,
+                                    dna_mod_option,
+                                    self.allow_non_primary,
+                                    mod_codes.clone(),
+                                    per_mod_thresholds.clone(),
+                                    edge_filter.as_ref(),
+                                    0,
+                                    self.max_depth,
+                                )?;
+                                workers.push(Box::new(worker))
+                            } else {
+                                master_progress.suspend(|| {
+                                    info_once!(
+                                        "enabling modscore calculation with \
+                                         bedRMod option"
+                                    )
+                                });
+                                let worker = DnaPileupWorker::<
+                                    DynamicModScore,
+                                    KlScoreMatrix<CountsMatrix>,
+                                    2,
+                                    true,
+                                    true,
+                                >::new(
+                                    &in_bam_fp,
+                                    ref_fasta,
+                                    false,
+                                    base_thresholds,
+                                    motif_bases,
+                                    dna_mod_option,
+                                    self.allow_non_primary,
+                                    mod_codes.clone(),
+                                    per_mod_thresholds.clone(),
+                                    edge_filter.as_ref(),
+                                    0,
+                                    self.max_depth,
+                                )?;
+                                workers.push(Box::new(worker))
+                            }
                         } else {
                             let worker = DnaPileupWorker::<
                                 Dynamic,

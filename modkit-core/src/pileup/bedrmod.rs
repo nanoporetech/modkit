@@ -67,6 +67,13 @@ pub(crate) struct BedRModArgs {
     #[clap(help_heading = "BedRMod Options")]
     #[arg(long, action = clap::ArgAction::Append, num_args = 3, requires = "bedrmod", hide_short_help = true)]
     modomics_code: Option<Vec<String>>,
+    #[clap(help_heading = "BedRMod Options")]
+    #[arg(
+        long,
+        requires_all = ["bedrmod", "no_filtering"],
+        hide_short_help = true,
+    )]
+    pub bayes_score: bool,
 }
 
 impl BedRModArgs {
