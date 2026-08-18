@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -27,7 +28,7 @@ use crate::fasta::MotifLocationsLookup;
 use crate::interval_chunks::{
     ChromCoordinatesFeeder, ReferenceIntervalBatchesFeeder, TotalLength,
 };
-use crate::mod_bam::{prob_to_qual, CollapseMethod, EdgeFilter};
+use crate::mod_bam::{CollapseMethod, EdgeFilter};
 use crate::mod_base_code::{
     DnaBase, ModCodeRepr, ModifiedBasesOptions, ANY_ADENINE, ANY_CYTOSINE,
     ANY_GUANINE, ANY_THYMINE, METHYL_CYTOSINE, SIX_METHYL_ADENINE,
@@ -1312,6 +1313,7 @@ impl ModBamPileup {
                             edge_filter.as_ref(),
                             1,
                             u16::MAX,
+                            0f32,
                         )
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1351,6 +1353,7 @@ impl ModBamPileup {
                             edge_filter.as_ref(),
                             0,
                             u16::MAX,
+                            0f32,
                         )
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1395,6 +1398,7 @@ impl ModBamPileup {
                                 edge_filter.as_ref(),
                                 0,
                                 u16::MAX,
+                                0f32
                             )
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1463,15 +1467,19 @@ impl ModBamPileup {
                             edge_filter.as_ref(),
                             motif_offset as u32,
                             self.max_depth,
+                            0f32,
                         )?;
                         workers.push(Box::new(worker))
                     } else {
                         if self.bedrmodargs.enabled() {
-                            if self.bedrmodargs.bayes_score {
+                            if let Some(bayes_threshold) =
+                                self.bedrmodargs.bayes_percentile
+                            {
                                 master_progress.suspend(|| {
                                     info_once!(
                                         "enabling Bayes modscore calculation \
-                                         with bedRMod option"
+                                         with bedRMod option, using \
+                                         {bayes_threshold} percentile"
                                     )
                                 });
                                 let worker = DnaPileupWorker::<
@@ -1493,6 +1501,7 @@ impl ModBamPileup {
                                     edge_filter.as_ref(),
                                     0,
                                     self.max_depth,
+                                    bayes_threshold,
                                 )?;
                                 workers.push(Box::new(worker))
                             } else {
@@ -1521,6 +1530,7 @@ impl ModBamPileup {
                                     edge_filter.as_ref(),
                                     0,
                                     self.max_depth,
+                                    0f32,
                                 )?;
                                 workers.push(Box::new(worker))
                             }
@@ -1543,6 +1553,7 @@ impl ModBamPileup {
                                 edge_filter.as_ref(),
                                 0,
                                 self.max_depth,
+                                0f32,
                             )?;
                             workers.push(Box::new(worker))
                         }

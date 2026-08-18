@@ -7,6 +7,7 @@ use anyhow::{anyhow, bail};
 use bitvec::slice::BitSlice;
 use common_macros::hash_map;
 use itertools::Itertools;
+use log::{debug, trace};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::BitOrAssign;
 
@@ -94,6 +95,7 @@ impl<
         edge_filter: Option<&EdgeFilter>,
         motif_offset: u32,
         max_depth: u16,
+        bayes_score_percentile: f32,
     ) -> anyhow::Result<Self> {
         let combine_mods = match dna_mod_option {
             DnaModOption::Combine => true,
@@ -117,7 +119,14 @@ impl<
             edge_filter.map(|ef| ef.edge_filter_start).unwrap_or(0usize);
         let edge_filter_end =
             edge_filter.map(|ef| ef.edge_filter_end).unwrap_or(0usize);
-        let matrix = M::new(0usize, phased, mod_codes, motif_offset, max_depth);
+        let matrix = M::new(
+            0usize,
+            phased,
+            mod_codes,
+            motif_offset,
+            max_depth,
+            bayes_score_percentile,
+        );
 
         Ok(Self {
             reader,
@@ -1035,6 +1044,7 @@ pub(super) trait ACountsMatrix<T, const STRANDS: usize, const CHECK_DEPTH: bool>
         mod_codes: Vec<(DnaBase, ModCodeRepr)>,
         motif_offset: u32,
         max_depth: u16,
+        bayes_score_percentile: f32,
     ) -> Self;
     fn reset(&mut self, width: usize, phased: bool);
     #[inline]
@@ -1181,6 +1191,7 @@ impl ACountsMatrix<DnaAllContext, 2, false> for CountsMatrix {
         mod_codes: Vec<(DnaBase, ModCodeRepr)>,
         motif_offset: u32,
         max_depth: u16,
+        _bayes_score_percentile: f32,
     ) -> Self {
         let strand_width = width * DNA_N_FEATURES;
         let size = if phased {
@@ -1414,6 +1425,7 @@ impl ACountsMatrix<DnaCytosineCombine, 2, false> for CountsMatrix {
         mod_codes: Vec<(DnaBase, ModCodeRepr)>,
         motif_offset: u32,
         max_depth: u16,
+        _bayes_score_percentile: f32,
     ) -> Self {
         let strand_width = width * DNA_N_FEATURES_C_COMBINE;
         let size = if phased {
@@ -1603,6 +1615,7 @@ impl ACountsMatrix<DnaCpGCombineStrands, 1, false> for CountsMatrix {
         mod_codes: Vec<(DnaBase, ModCodeRepr)>,
         motif_offset: u32,
         max_depth: u16,
+        _bayes_score_percentile: f32,
     ) -> Self {
         let strand_width = width * DNA_N_FEATURES;
         let size = if phased {
@@ -1826,6 +1839,7 @@ impl<const STRANDS: usize, const CHECK_DEPTH: bool>
         mod_codes: Vec<(DnaBase, ModCodeRepr)>,
         motif_offset: u32,
         max_depth: u16,
+        _bayes_score_percentile: f32,
     ) -> Self {
         // N <- n_modified_bases
         // [N_diff, N_delete, N_nocall, N_canonical{A,C,G,T},
@@ -2193,6 +2207,7 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
         mod_codes: Vec<(DnaBase, ModCodeRepr)>,
         motif_offset: u32,
         max_depth: u16,
+        _bayes_score_percentile: f32,
     ) -> Self {
         assert!(!_phased);
         let codes_per_base =
@@ -2212,8 +2227,14 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<DynamicModScore, 2, true>
             assert!(*x <= 4);
         }
         let max_codes_per_base = n_classes.iter().max().copied().unwrap();
-        let counts_matrix =
-            M::new(width, false, mod_codes.clone(), motif_offset, max_depth);
+        let counts_matrix = M::new(
+            width,
+            false,
+            mod_codes.clone(),
+            motif_offset,
+            max_depth,
+            0f32,
+        );
 
         let strand_width = Self::calc_strand_width(width, max_codes_per_base);
         let size = strand_width * 2; // two strands
@@ -2792,15 +2813,13 @@ impl<'a, I: Iterator<Item = PileupFeatureCounts2>> Iterator
 }
 
 type CodePosQual = (ModCodeRepr, u32, u8);
-type PosQual = (u32, u8);
 
 pub(crate) struct BayesScoreMatrix<M> {
     counts_matrix: M,
     n_mods_per_base: [usize; 4],
     pos_strand_probs: Vec<CodePosQual>,
     neg_strand_probs: Vec<CodePosQual>,
-    pos_unmod_probs: Vec<PosQual>,
-    neg_unmod_probs: Vec<PosQual>,
+    percentile: f32,
 }
 
 impl<M> BayesScoreMatrix<M> {
@@ -2816,22 +2835,14 @@ impl<M> BayesScoreMatrix<M> {
         } else {
             &mut self.pos_strand_probs
         };
-        let unmod_arr = if reverse {
-            &mut self.neg_unmod_probs
-        } else {
-            &mut self.pos_unmod_probs
-        };
 
         let n_mod_codes = self.n_mods_per_base[reference_base as usize];
         assert!(n_mod_codes <= 4);
-        let mut unmod_qual = 255u8;
         for idx in 0..n_mod_codes {
             let elem =
                 (mod_state.mod_codes[idx], rpos, mod_state.mod_quals[idx]);
-            unmod_qual = unmod_qual.saturating_sub(elem.2);
             arr.push(elem);
         }
-        unmod_arr.push((rpos, unmod_qual));
     }
 }
 
@@ -2844,6 +2855,7 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<BayesModScore, 2, true>
         mod_codes: Vec<(DnaBase, ModCodeRepr)>,
         motif_offset: u32,
         max_depth: u16,
+        bayes_score_percentile: f32,
     ) -> Self {
         let codes_per_base =
             mod_codes.iter().fold(HashMap::new(), |mut agg, (base, _code)| {
@@ -2861,16 +2873,21 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<BayesModScore, 2, true>
         for x in n_mods_per_base.iter() {
             assert!(*x <= 4);
         }
-        let counts_matrix =
-            M::new(width, false, mod_codes.clone(), motif_offset, max_depth);
+        let counts_matrix = M::new(
+            width,
+            false,
+            mod_codes.clone(),
+            motif_offset,
+            max_depth,
+            bayes_score_percentile,
+        );
 
         Self {
             counts_matrix,
             pos_strand_probs: Vec::with_capacity(width * 30),
             neg_strand_probs: Vec::with_capacity(width * 30),
             n_mods_per_base,
-            pos_unmod_probs: Vec::with_capacity(width * 30),
-            neg_unmod_probs: Vec::with_capacity(width * 30),
+            percentile: bayes_score_percentile,
         }
     }
 
@@ -2932,7 +2949,12 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<BayesModScore, 2, true>
         reverse: bool,
         haplotype: u8,
     ) {
-        unreachable!("should not be allowed to use filtering with Bayes Score")
+        self.counts_matrix.incr_filtered_count(
+            rpos,
+            canonical_base,
+            reverse,
+            haplotype,
+        );
     }
 
     fn incr_diff_call(
@@ -2948,7 +2970,7 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<BayesModScore, 2, true>
     }
 
     fn stride(&self, dna_mod_option: DnaModOption) -> usize {
-        todo!()
+        self.counts_matrix.stride(dna_mod_option)
     }
 
     fn strand_width(&self) -> usize {
@@ -2989,19 +3011,31 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<BayesModScore, 2, true>
         let pos_mod_quals_sorted = self.pos_strand_probs.iter().sorted_by(
             |(a_code, a_pos, _), (b_code, b_pos, _)| {
                 if a_pos == b_pos {
-                    a_code.cmp(b_code)
+                    let rank_a = self
+                        .counts_matrix
+                        .mod_codes()
+                        .iter()
+                        .position(|(_x, y)| y == a_code)
+                        .unwrap();
+                    let rank_b = self
+                        .counts_matrix
+                        .mod_codes()
+                        .iter()
+                        .position(|(_x, y)| y == b_code)
+                        .unwrap();
+                    rank_a.cmp(&rank_b)
                 } else {
                     a_pos.cmp(b_pos)
                 }
             },
         );
-        let pos_unmod_quals_sorted =
-            self.pos_unmod_probs.iter().sorted_by(|(a, _), (b, _)| a.cmp(b));
+        // let pos_mod_quals_sorted = pos_mod_quals_sorted.collect::<Vec<_>>();
+        // debug!("pos_mod_quals_sorted={pos_mod_quals_sorted:?}");
 
         let pos_strand_scored = BayesScoreAdder::new(
             pos_pfcs,
             pos_mod_quals_sorted,
-            pos_unmod_quals_sorted,
+            self.percentile,
             start_pos,
         );
         let neg_counts =
@@ -3016,18 +3050,28 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<BayesModScore, 2, true>
         let neg_probs_sorted = self.neg_strand_probs.iter().sorted_by(
             |(a_code, a_pos, _), (b_code, b_pos, _)| {
                 if a_pos == b_pos {
-                    a_code.cmp(b_code)
+                    let rank_a = self
+                        .counts_matrix
+                        .mod_codes()
+                        .iter()
+                        .position(|(_x, y)| y == a_code)
+                        .unwrap();
+                    let rank_b = self
+                        .counts_matrix
+                        .mod_codes()
+                        .iter()
+                        .position(|(_x, y)| y == b_code)
+                        .unwrap();
+                    rank_a.cmp(&rank_b)
                 } else {
                     a_pos.cmp(b_pos)
                 }
             },
         );
-        let neg_unmod_quals_sorted =
-            self.neg_unmod_probs.iter().sorted_by(|(a, _), (b, _)| a.cmp(b));
         let neg_strand_scored = BayesScoreAdder::new(
             neg_pfcs,
             neg_probs_sorted,
-            neg_unmod_quals_sorted,
+            self.percentile,
             start_pos,
         );
         pos_strand_scored
@@ -3048,91 +3092,133 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<BayesModScore, 2, true>
     }
 }
 
-struct BayesScoreAdder<I, C, U> {
+struct BayesScoreAdder<I, C> {
     pfcs: I,
     mod_quals: C,
-    unmod_quals: U,
-    start_pos: u32,
-    mod_scores: [u16; 4],
-    current_mod_score_idx: usize,
-    mods_at_curent_pos: usize,
-    next_pos_qual: Option<PosQual>,
     next_code_pos_qual: Option<CodePosQual>,
+    quals: [u16; 256],
+    start_pos: u32,
+    percentile: f32,
 }
 
 impl<
         'a,
         I: Iterator<Item = PileupFeatureCounts2>,
         C: Iterator<Item = &'a CodePosQual>,
-        U: Iterator<Item = &'a PosQual>,
-    > BayesScoreAdder<I, C, U>
+    > BayesScoreAdder<I, C>
 {
-    fn new(pfcs: I, mod_quals: C, unmod_quals: U, start_pos: u32) -> Self {
-        // Self { pfcs, probs, start_pos, quals: [0u16; 256] }
-        todo!()
+    fn new(pfcs: I, mut mod_quals: C, percentile: f32, start_pos: u32) -> Self {
+        let next_code_pos_qual = mod_quals.next().copied();
+        let quals = [0u16; 256];
+
+        Self {
+            pfcs,
+            mod_quals,
+            next_code_pos_qual,
+            quals,
+            start_pos,
+            percentile,
+        }
     }
 
-    fn set_state(&mut self) {
-        let (pos, unmod_qual) = self.next_pos_qual.unwrap();
-        let (mod_code, mod_pos, mod_qual) = self.next_code_pos_qual.unwrap();
-        assert_eq!(pos, mod_pos);
-        let mut total_reads = 0usize;
-        let mut all_quals = [0u16; 256];
-        let mut mod_quals = [0u8; 256 * 4]; // max allowed 4 mods
-        let mut mod_no = 0usize;
-        let mut curr_mod_code = mod_code;
-
-        all_quals[unmod_qual as usize] =
-            all_quals[unmod_qual as usize].saturating_add(1);
-        total_reads = total_reads.saturating_add(1);
-        let idx = mod_qual as usize;
-        assert!(idx < mod_quals.len());
-        mod_quals[idx] = mod_quals[idx].saturating_add(1);
-
+    fn get_next_score(&mut self, percentile: f32) -> (ModCodeRepr, u32, u16) {
+        self.quals.iter_mut().for_each(|x| *x = 0u16);
+        let (code, position, first_qual) = self.next_code_pos_qual.unwrap();
+        self.quals[first_qual as usize] =
+            self.quals[first_qual as usize].saturating_add(1);
+        let mut total = 1usize;
         loop {
-            let Some((p, q)) = self.unmod_quals.next().copied() else {
-                break;
-            };
-
-            if p == pos {
-                all_quals[q as usize] = all_quals[q as usize].saturating_add(1);
-                total_reads = total_reads.saturating_add(1);
-            } else {
-                self.next_pos_qual = Some((p, q));
-                break;
-            }
-        }
-
-        loop {
-            let Some((c, p, q)) = self.mod_quals.next().copied() else {
-                break;
-            };
-            if p == pos {
-                if c == curr_mod_code {
-                    let idx = (256 * mod_no) + q as usize;
-                    assert!(idx < mod_quals.len());
-                    mod_quals[idx] = mod_quals[idx].saturating_add(1);
+            if let Some((c, p, q)) = self.mod_quals.next().copied() {
+                if c == code {
+                    assert_eq!(position, p);
+                    self.quals[q as usize] =
+                        self.quals[q as usize].saturating_add(1);
+                    total = total.saturating_add(1);
                 } else {
-                    mod_no += 1;
-                    curr_mod_code = c;
-                    let idx = (256 * mod_no) + q as usize;
-                    assert!(idx < mod_quals.len());
-                    mod_quals[idx] = mod_quals[idx].saturating_add(1);
+                    self.next_code_pos_qual = Some((c, p, q));
+                    break;
                 }
             } else {
-                self.next_code_pos_qual = Some((c, p, q));
                 break;
             }
         }
+        assert!(total > 0);
+        let target = ((total - 1usize) as f32 * percentile).round() as u64;
+        let threshold_qual = match self.quals.iter().enumerate().try_fold(
+            (0usize, 0u64),
+            |(_, mut cumulative), (idx, &count)| {
+                cumulative = cumulative.saturating_add(count as u64);
+                if cumulative > target {
+                    std::ops::ControlFlow::Break((idx, cumulative))
+                } else {
+                    std::ops::ControlFlow::Continue((0usize, cumulative))
+                }
+            },
+        ) {
+            std::ops::ControlFlow::Continue((t, _)) => t,
+            std::ops::ControlFlow::Break((t, _)) => t,
+        };
+        // trace!("calculated threshold qual {threshold_qual} (p={}) at
+        // {position} for {code}", qual_to_prob(threshold_qual));
 
-        todo!()
-    }
+        let mut mod_stats = ModProbsStats::default();
+        let mut unmod_stats = ModProbsStats::default();
 
-    fn get_next_score(&mut self) -> u16 {
-        if self.current_mod_score_idx >= self.mods_at_curent_pos {
-            self.set_state();
+        for (q, p) in QualToProbIter::new(&self.quals) {
+            if q < threshold_qual {
+                unmod_stats.update(p);
+            } else {
+                mod_stats.update(p);
+            }
         }
-        self.mod_scores[self.current_mod_score_idx]
+
+        let (mean_modified, std_modified) = if mod_stats.count == 0 {
+            (mod_stats.mean(), 1.0f32)
+        } else {
+            (mod_stats.mean(), mod_stats.population_std())
+        };
+
+        // let (mean_unmodified, std_unmodified) = if unmod_stats.count == 0 {
+        //     (mod_stats.mean(), 0.0f32)
+        // } else {
+        //     (unmod_stats.mean(), unmod_stats.population_std())
+        // };
+        //
+        let std_unmodified = if unmod_stats.count == 0 {
+            0f32
+        } else {
+            unmod_stats.population_std()
+        };
+
+        let effective_coverage = total.max(5usize) as f32;
+
+        let p_score = 0.6 * mean_modified
+            + 0.2 * (1.0 - std_modified)
+            + 0.2 * (1.0 - std_unmodified);
+
+        assert!(p_score.is_finite());
+        assert!(p_score > 0.0);
+        let alpha =
+            ((effective_coverage + 1.0f32).log10() * p_score).max(1.0f32);
+        let beta = effective_coverage / p_score;
+        assert!(alpha.is_finite());
+        assert!(beta.is_finite());
+        let denominator = alpha + beta + 1.0f32;
+        let denominator = denominator as f64;
+        assert!(denominator.is_finite());
+        assert!(denominator > 0f64);
+        let log_prob_none = QualToProbIter::new(&self.quals)
+            .map(|(_, p)| {
+                let p = p as f64;
+                let alpha = alpha as f64;
+                let shrunk_probability = (alpha + p) / denominator;
+                (-shrunk_probability).ln_1p()
+            })
+            .sum::<f64>();
+        let existence_probability = (-log_prob_none.exp_m1()).clamp(0.0, 1.0);
+        let score = (existence_probability * 1000f64).round() as u16;
+
+        (code, position, score)
     }
 }
 
@@ -3140,21 +3226,80 @@ impl<
         'a,
         I: Iterator<Item = PileupFeatureCounts2>,
         C: Iterator<Item = &'a CodePosQual>,
-        U: Iterator<Item = &'a PosQual>,
-    > Iterator for BayesScoreAdder<I, C, U>
+    > Iterator for BayesScoreAdder<I, C>
 {
     type Item = PileupFeatureCounts2;
 
     fn next(&mut self) -> Option<Self::Item> {
         let mut pfc = self.pfcs.next()?;
         if pfc.is_valid() {
-            let score = self.get_next_score();
+            let (check, check_pos, score) =
+                self.get_next_score(self.percentile);
+            assert_eq!(check_pos, pfc.position - self.start_pos);
+            assert_eq!(check, pfc.mod_code);
             pfc.score = score;
             Some(pfc)
         } else {
             Some(pfc)
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ModProbsStats {
+    count: usize,
+    mean: f32,
+    m2: f32,
+    // quals: [u16; 256],
+}
+
+impl ModProbsStats {
+    // fn reset(&mut self) {
+    //     self.count = 0usize;
+    //     self.mean = 0f32;
+    //     self.m2 = 0f32;
+    //     // self.quals.iter_mut().for_each(|x| *x = 0u16);
+    // }
+
+    fn update(&mut self, value: f32) {
+        // let value = qual_to_prob(qual);
+        // self.quals[qual as usize] = self.quals[qual as
+        // usize].saturating_add(1);
+        self.count += 1;
+
+        let n = self.count as f32;
+        let delta = value - self.mean;
+
+        self.mean += delta / n;
+
+        let delta_after_update = value - self.mean;
+        self.m2 += delta * delta_after_update;
+    }
+
+    fn mean(&self) -> f32 {
+        assert!(self.count > 0);
+        self.mean
+    }
+
+    fn population_std(&self) -> f32 {
+        assert!(self.count > 0);
+        let variance = self.m2 / self.count as f32;
+        variance.max(0.0).sqrt()
+    }
+
+    // fn percentile(&self, p: f32) -> f32 {
+    //     assert!(self.count > 0);
+    //     let target = ((self.count - 1usize) as f32 * p).round() as u64;
+
+    //     let mut cumulative = 0;
+    //     for (value, &count) in self.quals.iter().enumerate() {
+    //         cumulative = cumulative.saturating_add(count as u64);
+    //         if cumulative > target {
+    //             return qual_to_prob(value);
+    //         }
+    //     }
+    //     unreachable!()
+    // }
 }
 
 struct QualToProbIter<'a> {
@@ -3178,7 +3323,7 @@ impl<'a> QualToProbIter<'a> {
 }
 
 impl<'a> Iterator for QualToProbIter<'a> {
-    type Item = f32;
+    type Item = (usize, f32);
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.curr_index >= self.size {
@@ -3187,7 +3332,7 @@ impl<'a> Iterator for QualToProbIter<'a> {
             if self.curr_count > 0u16 {
                 let prob = qual_to_prob(self.curr_index);
                 self.curr_count = self.curr_count.saturating_sub(1);
-                Some(prob)
+                Some((self.curr_index, prob))
             } else {
                 assert_eq!(self.curr_count, 0u16);
                 self.curr_index = self.curr_index.saturating_add(1);
