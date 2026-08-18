@@ -1222,11 +1222,12 @@ fn format_feature_counts2(
     write!(buff, "{}{TAB}", feature_count.raw_strand)?;
     write!(buff, "{pos}{TAB}{pp1}{TAB}")?;
     write!(buff, "255,0,0{TAB}")?;
-    let cov_val = if bedrmod_spec {
-        feature_count.filtered_coverage + feature_count.n_filtered
-    } else {
-        feature_count.filtered_coverage
-    };
+    let cov_val = feature_count.filtered_coverage;
+    // let cov_val = if bedrmod_spec {
+    //     feature_count.filtered_coverage + feature_count.n_filtered
+    // } else {
+    //     feature_count.filtered_coverage
+    // };
     write!(buff, "{}{TAB}", cov_val)?;
     write!(buff, "{:.2}{TAB}", fraction_modified * 100f32)?;
     write!(buff, "{}{TAB}", feature_count.n_modified)?;
