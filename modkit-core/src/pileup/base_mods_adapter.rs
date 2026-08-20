@@ -25,6 +25,7 @@ pub(crate) struct ModState {
     pub mod_qual: u8,
     pub mod_quals: [u8; 4],
     pub mod_codes: [ModCodeRepr; 4],
+    pub mod_flags: u8,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -308,6 +309,7 @@ impl<'a, const SIZE: usize, const MODSCORE: bool>
             let mut mod_code = ModCodeRepr::Code(base as char);
             let mut mod_codes = [mod_code; 4];
             let mut mod_quals = [0u8; 4];
+            let mut mod_flags = 0u8;
             for i in 0..self.n_codes {
                 if self.canonical_bases[i] == base
                     && self.mm_next[i].map(|x| x == 0).unwrap_or(false)
@@ -326,6 +328,8 @@ impl<'a, const SIZE: usize, const MODSCORE: bool>
                                 }
                             })
                         {
+                            assert!(j < 4);
+                            mod_flags |= 1 << j;
                             mod_quals[j] = q;
                             mod_codes[j] = self.mod_codes[i];
                         }
@@ -351,6 +355,7 @@ impl<'a, const SIZE: usize, const MODSCORE: bool>
                     canonical_qual,
                     mod_quals,
                     mod_codes,
+                    mod_flags,
                 ))
             } else {
                 let mod_threshold = mod_thresholds
@@ -374,6 +379,7 @@ impl<'a, const SIZE: usize, const MODSCORE: bool>
                     mod_qual,
                     mod_quals,
                     mod_codes,
+                    mod_flags,
                 ))
             };
 

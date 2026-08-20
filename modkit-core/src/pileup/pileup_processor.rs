@@ -7,7 +7,6 @@ use anyhow::{anyhow, bail};
 use bitvec::slice::BitSlice;
 use common_macros::hash_map;
 use itertools::Itertools;
-use log::{debug, trace};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::BitOrAssign;
 
@@ -2820,9 +2819,15 @@ pub(crate) struct BayesScoreMatrix<M> {
     pos_strand_probs: Vec<CodePosQual>,
     neg_strand_probs: Vec<CodePosQual>,
     percentile: f32,
+    mod_codes: Vec<(DnaBase, ModCodeRepr)>,
 }
 
 impl<M> BayesScoreMatrix<M> {
+    #[inline]
+    fn iter_flag(flags: u8) -> impl Iterator<Item = bool> {
+        (0..4).map(move |i| (flags & (1 << i)) != 0)
+    }
+
     fn update_probs(
         &mut self,
         reference_base: DnaBase,
@@ -2838,10 +2843,28 @@ impl<M> BayesScoreMatrix<M> {
 
         let n_mod_codes = self.n_mods_per_base[reference_base as usize];
         assert!(n_mod_codes <= 4);
-        for idx in 0..n_mod_codes {
-            let elem =
-                (mod_state.mod_codes[idx], rpos, mod_state.mod_quals[idx]);
-            arr.push(elem);
+        if mod_state.inferred {
+            self.mod_codes
+                .iter()
+                .filter_map(|(b, c)| {
+                    if *b == mod_state.primary_base {
+                        Some(*c)
+                    } else {
+                        None
+                    }
+                })
+                .for_each(|code| {
+                    let elem = (code, rpos, 0u8);
+                    arr.push(elem);
+                });
+        } else {
+            for (i, b) in Self::iter_flag(mod_state.mod_flags).enumerate() {
+                if b {
+                    let elem =
+                        (mod_state.mod_codes[i], rpos, mod_state.mod_quals[i]);
+                    arr.push(elem);
+                }
+            }
         }
     }
 }
@@ -2888,6 +2911,7 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<BayesModScore, 2, true>
             neg_strand_probs: Vec::with_capacity(width * 30),
             n_mods_per_base,
             percentile: bayes_score_percentile,
+            mod_codes,
         }
     }
 
@@ -3016,7 +3040,7 @@ impl<M: ACountsMatrix<Dynamic, 2, true>> ACountsMatrix<BayesModScore, 2, true>
                         .mod_codes()
                         .iter()
                         .position(|(_x, y)| y == a_code)
-                        .unwrap();
+                        .expect(&format!("didn't find {a_code}"));
                     let rank_b = self
                         .counts_matrix
                         .mod_codes()
@@ -3235,7 +3259,7 @@ impl<
         if pfc.is_valid() {
             let (check, check_pos, score) =
                 self.get_next_score(self.percentile);
-            assert_eq!(check_pos, pfc.position - self.start_pos);
+            assert_eq!(check_pos + self.start_pos, pfc.position, "{pfc:?}");
             assert_eq!(check, pfc.mod_code);
             pfc.score = score;
             Some(pfc)
