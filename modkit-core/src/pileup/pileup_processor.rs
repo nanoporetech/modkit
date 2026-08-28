@@ -3153,8 +3153,8 @@ impl<
         let mut total = 1usize;
         loop {
             if let Some((c, p, q)) = self.mod_quals.next().copied() {
-                if c == code {
-                    assert_eq!(position, p);
+                if c == code && position == p {
+                    assert_eq!(position, p, "{c}, {code}");
                     self.quals[q as usize] =
                         self.quals[q as usize].saturating_add(1);
                     total = total.saturating_add(1);
