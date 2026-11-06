@@ -703,7 +703,9 @@ impl ModBamPileup {
             }
 
             if Self::is_simple_dna(&modified_bases)
-                && !(self.use_dynamic || self.high_depth)
+                && !(self.use_dynamic
+                    || self.high_depth
+                    || self.bedrmodargs.enabled())
             {
                 let other_cytosine_mod =
                     modified_bases.iter().find_map(|(b, c)| {
@@ -1269,7 +1271,6 @@ impl ModBamPileup {
             })
             .unwrap_or_else(Vec::new);
 
-        debug!("per_mod_thresholds={per_mod_thresholds:?}");
         let mut workers: Vec<Box<dyn PileupWorker>> = Vec::new();
         match preset {
             Some(Presets::DnaCpGCombineStrands { cytosine_other_mod }) => {
