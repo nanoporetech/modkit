@@ -48,6 +48,7 @@ hts-sys = "=2.2.0"
 rust-lapper = "1.1.0"
 rustc-hash = "1.1.0"
 rv = "=0.16.0"
+serde = { version = "1", features = ["derive"] }
 statrs = "0.16.0"
 substring = "1.4.5"
 thiserror = "2.0.11"

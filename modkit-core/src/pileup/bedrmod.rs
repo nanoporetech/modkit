@@ -1,5 +1,10 @@
+use std::fs::File;
+use std::io::{BufReader, BufWriter};
+use std::ops::Add;
+
 use anyhow::anyhow;
 use clap::Args;
+use indicatif::{MultiProgress, ProgressIterator};
 use itertools::Itertools;
 use linear_map::LinearMap;
 use log::warn;
@@ -9,6 +14,7 @@ use rustc_hash::FxHashMap;
 use crate::mod_base_code::{
     DnaBase, ModCodeRepr, ModifiedBasesOptions, RNA_CODES_TO_MODOMICS_NAMES,
 };
+use crate::util::get_ticker;
 use crate::writers::bedrmod_bedmethyl_header;
 
 #[derive(Args, Clone, Debug)]
@@ -68,8 +74,17 @@ pub(crate) struct BedRModArgs {
     #[arg(long, action = clap::ArgAction::Append, num_args = 3, requires = "bedrmod", hide_short_help = true)]
     modomics_code: Option<Vec<String>>,
     #[clap(help_heading = "BedRMod Options")]
-    #[arg(long, requires = "bedrmod", hide_short_help = true)]
-    pub bayes_percentile: Option<f32>,
+    #[arg(
+        long,
+        requires = "bedrmod",
+        hide_short_help = true,
+        default_value_t = 0.9f32
+    )]
+    pub bayes_percentile: f32,
+
+    #[clap(help_heading = "BedRMod Options")]
+    #[arg(long, requires = "bedrmod", hide = true, default_value_t = false)]
+    pub skip_metadata: bool,
 }
 
 impl BedRModArgs {
@@ -102,6 +117,9 @@ impl BedRModArgs {
         bam_header: &bam::HeaderView,
         modified_base_options: &[ModifiedBasesOptions],
     ) -> anyhow::Result<String> {
+        if self.skip_metadata {
+            return Ok(bedrmod_bedmethyl_header());
+        }
         let user_modomics_codes: FxHashMap<ModifiedBasesOptions, String> =
             self.parse_user_modomics_codes()?;
         let header = bam::Header::from_template(bam_header);
@@ -218,6 +236,215 @@ impl BedRModArgs {
         ];
         let header = header_lines.join("\n");
         Ok(header)
+    }
+
+    pub(crate) fn calculate_final_scores<P: AsRef<std::path::Path>>(
+        &self,
+        path: P,
+        out_path: P,
+        bgzf: bool,
+        mod_codes: &[ModCodeRepr],
+        min_max_coverage: &[u16],
+        min_max_max_qual: &[u8],
+        master_progress: &MultiProgress,
+    ) -> anyhow::Result<()> {
+        let min_max_cov_log2 = min_max_coverage
+            .iter()
+            .map(|x| ((*x) as f32).add(1f32).log2())
+            .collect::<Vec<f32>>();
+        let min_max_rank = min_max_max_qual
+            .iter()
+            .map(|q| Self::qual_to_rank(*q))
+            .collect::<Vec<f64>>();
+
+        #[derive(Debug, Clone, serde::Deserialize)]
+        struct BedMethylRecord {
+            pub chrom: String,
+            #[serde(rename = "chromStart")]
+            pub chrom_start: u64,
+            #[serde(rename = "chromEnd")]
+            pub chrom_end: u64,
+            /// Modification code: a letter ("m", "h", "a") or a ChEBI number
+            /// ("17596")
+            pub name: String,
+            pub score: u32,
+            pub strand: char, // '+', '-', or '.'
+            #[serde(rename = "thickStart")]
+            pub thick_start: u64,
+            #[serde(rename = "thickEnd")]
+            pub thick_end: u64,
+            /// RGB string such as "255,0,0"
+            pub color: String,
+            pub coverage: u32,
+            pub percent_modified: f64,
+            pub count_modified: u32,
+            pub count_canonical: u32,
+            pub count_other_mod: u32,
+            pub count_delete: u32,
+            pub count_fail: u32,
+            pub count_diff: u32,
+            pub count_nocall: u32,
+            pub score_bayesian: f64,
+            pub score_kl: f64,
+            pub max_pred_qual: u32,
+        }
+
+        #[derive(Debug, Clone, serde::Serialize)]
+        struct WideBedMethylRecord {
+            pub chrom: String,
+            #[serde(rename = "chromStart")]
+            pub chrom_start: u64,
+            #[serde(rename = "chromEnd")]
+            pub chrom_end: u64,
+            /// Modification code: a letter ("m", "h", "a") or a ChEBI number
+            /// ("17596")
+            pub name: String,
+            pub score: u32,
+            pub strand: char, // '+', '-', or '.'
+            #[serde(rename = "thickStart")]
+            pub thick_start: u64,
+            #[serde(rename = "thickEnd")]
+            pub thick_end: u64,
+            /// RGB string such as "255,0,0"
+            pub color: String,
+            pub coverage: u32,
+            pub percent_modified: f64,
+            pub count_modified: u32,
+            pub count_canonical: u32,
+            pub count_other_mod: u32,
+            pub count_delete: u32,
+            pub count_fail: u32,
+            pub count_diff: u32,
+            pub count_nocall: u32,
+            pub score_bayesian: f64,
+            pub score_kl: f64,
+            pub score_native: f64,
+            pub kl_frequency_delta: f64,
+        }
+
+        let reader = open_maybe_bgzf(path, bgzf)?;
+        let mut csv_reader = csv::ReaderBuilder::new()
+            .delimiter(b'\t')
+            .has_headers(false)
+            .comment(Some(b'#'))
+            .from_reader(reader);
+        let mut csv_writer = csv::WriterBuilder::new()
+            .delimiter(b'\t')
+            .has_headers(true)
+            .from_writer(BufWriter::new(File::create(out_path)?));
+
+        let mut mod_idx = 0usize;
+        let pb =
+            master_progress.add(get_ticker().with_message("finalizing scores"));
+        for result in
+            csv_reader.deserialize::<BedMethylRecord>().progress_with(pb)
+        {
+            let record = result?;
+            let this_mod = ModCodeRepr::parse(&record.name)
+                .expect("should be a valid mod code");
+            let curr_mod = mod_codes[mod_idx];
+            assert_eq!(curr_mod, this_mod);
+            let min_cov = min_max_cov_log2[mod_idx] as f64;
+            let max_cov = min_max_cov_log2[mod_idx + mod_codes.len()] as f64;
+            let min_rank = min_max_rank[mod_idx] as f64;
+            let max_rank = min_max_rank[mod_idx + mod_codes.len()] as f64;
+
+            let coverage = record.coverage as f64;
+            let frequency = record.percent_modified / 100f64;
+            let rank = Self::qual_to_rank(record.max_pred_qual as u8);
+
+            let std_coverage = Self::min_max_std(coverage, min_cov, max_cov);
+            let std_rank = Self::min_max_std(rank, min_rank, max_rank);
+            let score_native = 0.3333f64 * std_coverage
+                + 0.3333f64 * frequency
+                + 0.3333f64 * std_rank;
+            let wide_record = WideBedMethylRecord {
+                chrom: record.chrom,
+                chrom_start: record.chrom_start,
+                chrom_end: record.chrom_end,
+                name: curr_mod.to_string(),
+                score: record.score,
+                strand: record.strand,
+                thick_start: record.thick_start,
+                thick_end: record.thick_end,
+                color: record.color,
+                coverage: record.coverage,
+                percent_modified: record.percent_modified,
+                count_modified: record.count_modified,
+                count_canonical: record.count_canonical,
+                count_other_mod: record.count_other_mod,
+                count_delete: record.count_delete,
+                count_fail: record.count_fail,
+                count_diff: record.count_diff,
+                count_nocall: record.count_nocall,
+                score_bayesian: record.score_bayesian,
+                score_kl: record.score_kl,
+                score_native,
+                kl_frequency_delta: (record.score_kl - frequency),
+            };
+            csv_writer.serialize(wide_record)?;
+            mod_idx += 1;
+            if mod_idx >= mod_codes.len() {
+                mod_idx = 0usize;
+            }
+        }
+        Ok(())
+    }
+
+    fn qual_to_rank(qual: u8) -> f64 {
+        if qual < 217u8 {
+            0f64
+        } else if qual == 217u8 {
+            1f64
+        } else if qual <= 220u8 {
+            2f64
+        } else if qual <= 222u8 {
+            3f64
+        } else if qual <= 225u8 {
+            4f64
+        } else if qual <= 227u8 {
+            5f64
+        } else if qual <= 230u8 {
+            6f64
+        } else if qual <= 232u8 {
+            7f64
+        } else if qual <= 235u8 {
+            8f64
+        } else if qual <= 238u8 {
+            9f64
+        } else if qual <= 240u8 {
+            10f64
+        } else if qual <= 243u8 {
+            11f64
+        } else if qual <= 245u8 {
+            12f64
+        } else if qual <= 248u8 {
+            13f64
+        } else if qual <= 250u8 {
+            14f64
+        } else {
+            15f64
+        }
+    }
+
+    fn min_max_std(v: f64, min_val: f64, max_val: f64) -> f64 {
+        if min_val == max_val {
+            0f64
+        } else {
+            (v - min_val) / (max_val - min_val)
+        }
+    }
+}
+
+fn open_maybe_bgzf<P: AsRef<std::path::Path>>(
+    path: P,
+    is_gzip: bool,
+) -> std::io::Result<Box<dyn std::io::Read>> {
+    let reader = BufReader::new(File::open(path)?);
+    if is_gzip {
+        Ok(Box::new(gzp::bgzf::BgzfSyncReader::new(reader)))
+    } else {
+        Ok(Box::new(reader))
     }
 }
 

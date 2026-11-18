@@ -45,6 +45,8 @@ pub trait PileupWriter<T> {
         item: T,
         motif_labels: &[String],
     ) -> anyhow::Result<u64>;
+
+    fn get_min_maxes(&self) -> (Vec<u16>, Vec<u8>);
 }
 
 pub trait OutWriter<T> {
@@ -61,6 +63,65 @@ pub struct BedMethylWriter2<T: Write> {
     inner: RecordingWriter<T>,
     return_mem: Sender<ModBasePileup2>,
     bedrmod_spec: bool,
+    mod_codes: Vec<ModCodeRepr>,
+    // [min_x, min_y, ..., max_x, max_y]
+    // for each modification x, y, etc.
+    min_max_coverage: Vec<u16>,
+    min_max_max_probs: Vec<u8>,
+}
+
+impl<T: Write> BedMethylWriter2<T> {
+    fn index_for_code(&self, mod_code: ModCodeRepr) -> usize {
+        assert!(!self.mod_codes.is_empty());
+        self.mod_codes.iter().position(|x| *x == mod_code).unwrap()
+    }
+
+    fn update_min_maxes(
+        &mut self,
+        pileup_feature_counts2: &PileupFeatureCounts2,
+    ) {
+        if !self.bedrmod_spec {
+            return;
+        }
+        let min_index = self.index_for_code(pileup_feature_counts2.mod_code);
+        let max_index = min_index + self.mod_codes.len();
+        assert!(
+            max_index < self.mod_codes.len() * 2,
+            "{max_index} {:?}, {}",
+            &self.mod_codes,
+            pileup_feature_counts2.mod_code
+        );
+        let coverage = pileup_feature_counts2
+            .filtered_coverage
+            .saturating_add(pileup_feature_counts2.n_filtered);
+        let max_pred_prob = pileup_feature_counts2.max_prob_qual;
+
+        // coverage
+        let x = &mut self.min_max_coverage[min_index];
+        *x = (*x).min(coverage);
+        let x = &mut self.min_max_coverage[max_index];
+        *x = (*x).max(coverage);
+
+        // prob (for rank)
+        let x = &mut self.min_max_max_probs[min_index];
+        *x = (*x).min(max_pred_prob);
+        let x = &mut self.min_max_max_probs[max_index];
+        *x = (*x).max(max_pred_prob);
+    }
+
+    fn get_empty_min_maxes(
+        modified_bases_options: &[ModifiedBasesOptions],
+    ) -> (Vec<u16>, Vec<u8>, Vec<ModCodeRepr>) {
+        let mod_codes = modified_bases_options
+            .iter()
+            .map(|x| x.mod_code)
+            .unique()
+            .sorted()
+            .collect::<Vec<ModCodeRepr>>();
+        let min_max_coverage = vec![0u16; mod_codes.len() * 2];
+        let min_max_max_prob = vec![0u8; mod_codes.len() * 2];
+        (min_max_coverage, min_max_max_prob, mod_codes)
+    }
 }
 
 impl BedMethylWriter2<BufWriter<std::io::Stdout>> {
@@ -72,6 +133,9 @@ impl BedMethylWriter2<BufWriter<std::io::Stdout>> {
         multi_progress: MultiProgress,
         return_mem: Sender<ModBasePileup2>,
     ) -> anyhow::Result<Self> {
+        if bed_rmod_args.enabled() {
+            bail!("cannot use bedRMod with stdout")
+        }
         let write_pb = multi_progress.add(get_ticker_with_rate());
         write_pb.set_message(format!("B written stdout"));
         write_pb.set_position(0);
@@ -93,7 +157,10 @@ impl BedMethylWriter2<BufWriter<std::io::Stdout>> {
             buff,
             inner: writer,
             return_mem,
-            bedrmod_spec: bed_rmod_args.enabled(),
+            bedrmod_spec: false,
+            mod_codes: Vec::new(),
+            min_max_coverage: Vec::new(),
+            min_max_max_probs: Vec::new(),
         })
     }
 }
@@ -131,11 +198,23 @@ impl BedMethylWriter2<ParCompress<Bgzf>> {
             writer.write(bedrmod_header.as_bytes())?;
         }
         let buff = Cursor::new(vec![0u8; 1 << 20]);
+        let (min_max_coverage, min_max_max_probs, mod_codes) =
+            if bed_rmod_args.enabled() {
+                let Some(modified_bases_opts) = modified_bases_options else {
+                    bail!("bedRMod requires --modified-bases")
+                };
+                Self::get_empty_min_maxes(modified_bases_opts)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
         Ok(Self {
             buff,
             inner: writer,
             return_mem,
             bedrmod_spec: bed_rmod_args.enabled(),
+            mod_codes,
+            min_max_coverage,
+            min_max_max_probs,
         })
     }
 }
@@ -171,6 +250,15 @@ impl BedMethylWriter2<BufWriter<File>> {
                 bed_rmod_args.header(&header, modified_bases_options)?;
             writer.write(bedrmod_header.as_bytes())?;
         }
+        let (min_max_coverage, min_max_max_probs, mod_codes) =
+            if bed_rmod_args.enabled() {
+                let Some(modified_bases_opts) = modified_bases_options else {
+                    bail!("bedRMod requires --modified-bases")
+                };
+                Self::get_empty_min_maxes(modified_bases_opts)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
 
         let buff = Cursor::new(vec![0u8; 1 << 20]);
         Ok(Self {
@@ -178,6 +266,9 @@ impl BedMethylWriter2<BufWriter<File>> {
             inner: writer,
             return_mem,
             bedrmod_spec: bed_rmod_args.enabled(),
+            mod_codes,
+            min_max_coverage,
+            min_max_max_probs,
         })
     }
 }
@@ -199,6 +290,7 @@ impl<T: Write> PileupWriter<ModBasePileup2> for BedMethylWriter2<T> {
                 self.bedrmod_spec,
             )
             .unwrap();
+            self.update_min_maxes(pfc);
             let pos = self.buff.position() as usize;
             if pos >= 1 << 20 {
                 self.inner.write(&self.buff.get_ref()[..pos]).unwrap();
@@ -210,18 +302,28 @@ impl<T: Write> PileupWriter<ModBasePileup2> for BedMethylWriter2<T> {
         let _ = self.return_mem.send(item);
         Ok(n_rows)
     }
+
+    fn get_min_maxes(&self) -> (Vec<u16>, Vec<u8>) {
+        (self.min_max_coverage.clone(), self.min_max_max_probs.clone())
+    }
 }
 
 pub fn bedmethyl_header() -> String {
-    bedmethyl_header_op("valid_coverage")
+    bedmethyl_header_op("valid_coverage", &[])
 }
 
 pub fn bedrmod_bedmethyl_header() -> String {
-    bedmethyl_header_op("coverage")
+    bedmethyl_header_op(
+        "coverage",
+        &["score_bayesian", "score_kl", "max_pred_qual"],
+    )
 }
 
-fn bedmethyl_header_op(coverage_field: &'static str) -> String {
-    let fields = [
+fn bedmethyl_header_op(
+    coverage_field: &'static str,
+    extra_fields: &[&'static str],
+) -> String {
+    let mut fields = vec![
         "chrom",
         "chromStart",
         "chromEnd",
@@ -241,6 +343,9 @@ fn bedmethyl_header_op(coverage_field: &'static str) -> String {
         "count_diff",
         "count_nocall",
     ];
+    for x in extra_fields {
+        fields.push(x);
+    }
     let fields = fields.join("\t");
     format!("#{fields}\n")
 }
@@ -319,6 +424,10 @@ impl<T: Write> PileupWriter<ModBasePileup2> for BedMethylWriter<T> {
         std::thread::spawn(|| drop(item));
         Ok(rows_written)
     }
+
+    fn get_min_maxes(&self) -> (Vec<u16>, Vec<u8>) {
+        todo!()
+    }
 }
 
 impl<T: Write> PileupWriter<DuplexModBasePileup> for BedMethylWriter<T> {
@@ -390,6 +499,10 @@ impl<T: Write> PileupWriter<DuplexModBasePileup> for BedMethylWriter<T> {
             }
         }
         Ok(rows_written)
+    }
+
+    fn get_min_maxes(&self) -> (Vec<u16>, Vec<u8>) {
+        todo!()
     }
 }
 
@@ -560,6 +673,10 @@ impl<T: Write> PileupWriter<ModBasePileup2>
         }
         let _ = self.return_mem.send(item);
         Ok(rows_written)
+    }
+
+    fn get_min_maxes(&self) -> (Vec<u16>, Vec<u8>) {
+        todo!()
     }
 }
 
@@ -1214,20 +1331,19 @@ fn format_feature_counts2(
     write!(buff, "{}{TAB}", chrom_name)?;
     write!(buff, "{pos}{TAB}{pp1}{TAB}")?;
     write!(buff, "{}{TAB}", feature_count.mod_code)?;
-    if bedrmod_spec {
-        write!(buff, "{}{TAB}", feature_count.score)?;
-    } else {
-        write!(buff, "{}{TAB}", feature_count.filtered_coverage)?;
-    }
+    // BedRMod "wide" use filtered coverage as the "score" like regular
+    // bedMethyl
+    write!(buff, "{}{TAB}", feature_count.filtered_coverage)?;
     write!(buff, "{}{TAB}", feature_count.raw_strand)?;
     write!(buff, "{pos}{TAB}{pp1}{TAB}")?;
     write!(buff, "255,0,0{TAB}")?;
-    let cov_val = feature_count.filtered_coverage;
-    // let cov_val = if bedrmod_spec {
-    //     feature_count.filtered_coverage + feature_count.n_filtered
-    // } else {
-    //     feature_count.filtered_coverage
-    // };
+    // BedRMod "wide" use total coverage as coverage field
+    // let cov_val = feature_count.filtered_coverage;
+    let cov_val = if bedrmod_spec {
+        feature_count.filtered_coverage.saturating_add(feature_count.n_filtered)
+    } else {
+        feature_count.filtered_coverage
+    };
     write!(buff, "{}{TAB}", cov_val)?;
     write!(buff, "{:.2}{TAB}", fraction_modified * 100f32)?;
     write!(buff, "{}{TAB}", feature_count.n_modified)?;
@@ -1236,7 +1352,18 @@ fn format_feature_counts2(
     write!(buff, "{}{TAB}", feature_count.n_delete)?;
     write!(buff, "{}{TAB}", feature_count.n_filtered)?;
     write!(buff, "{}{TAB}", feature_count.n_diff)?;
-    write!(buff, "{}\n", feature_count.n_nocall)?;
+    if bedrmod_spec {
+        write!(buff, "{}{TAB}", feature_count.n_nocall)?;
+        write!(
+            buff,
+            "{}{TAB}",
+            half::f16::from_bits(feature_count.bayes_score)
+        )?;
+        write!(buff, "{}{TAB}", half::f16::from_bits(feature_count.score))?;
+        write!(buff, "{}\n", feature_count.max_prob_qual)?;
+    } else {
+        write!(buff, "{}\n", feature_count.n_nocall)?;
+    }
     Ok(())
 }
 
@@ -1476,5 +1603,9 @@ where
         let _ = self.return_mem.send(item);
 
         Ok(total_rows as u64)
+    }
+
+    fn get_min_maxes(&self) -> (Vec<u16>, Vec<u8>) {
+        todo!()
     }
 }

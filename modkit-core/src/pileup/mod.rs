@@ -31,6 +31,8 @@ pub struct PileupFeatureCounts2 {
     pub n_diff: u16,
     pub n_nocall: u16,
     pub motif_idxs: u8,
+    pub bayes_score: u16,
+    pub max_prob_qual: u8,
 }
 
 impl PileupFeatureCounts2 {

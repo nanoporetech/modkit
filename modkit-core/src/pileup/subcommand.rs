@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -37,9 +36,9 @@ use crate::motifs::motif_bed::{MotifInfo, RegexMotif};
 use crate::pileup::bedrmod::BedRModArgs;
 use crate::pileup::duplex::{process_region_duplex_batch, DuplexModBasePileup};
 use crate::pileup::pileup_processor::{
-    BayesModScore, BayesScoreMatrix, CountsMatrix, DnaAllContext,
-    DnaCpGCombineStrands, DnaCytosineCombine, DnaModOption, DnaPileupWorker,
-    Dynamic, DynamicModScore, GenericPileupWorker, KlScoreMatrix, PileupWorker,
+    CountsMatrix, DnaAllContext, DnaCpGCombineStrands, DnaCytosineCombine,
+    DnaModOption, DnaPileupWorker, Dynamic, DynamicModScore,
+    GenericPileupWorker, ModScoreWideMatrix, PileupWorker,
     DNA_BASES_CYTOSINE_FIRST,
 };
 use crate::pileup::{ModBasePileup2, PileupNumericOptions};
@@ -1101,6 +1100,12 @@ impl ModBamPileup {
                     if self.bgzf {
                         bail!("bgzf compression requires file output")
                     }
+                    if self.bedrmodargs.enabled() {
+                        bail!(
+                            "bedRmod cannot write to stdout, must be a \
+                             directory to deposit files"
+                        )
+                    }
                     if have_multiple_motifs && use_special_writer {
                         debug!("using multiple-motif stdout writer");
                         Box::new(MultipleMotifBedmethylWriter::new_stdout(
@@ -1155,6 +1160,11 @@ impl ModBamPileup {
                             )?)
                         }
                     } else {
+                        let out_bed_fp_str = if self.bedrmodargs.enabled() {
+                            format!("{out_fp_str}.bed")
+                        } else {
+                            out_fp_str.clone()
+                        };
                         if self.bgzf {
                             info!(
                                 "using bgzf compression with {} compression \
@@ -1162,7 +1172,7 @@ impl ModBamPileup {
                                 self.bgzf_threads
                             );
                             Box::new(BedMethylWriter2::new_bgzf(
-                                &Path::new(&out_fp_str).to_path_buf(),
+                                &Path::new(&out_bed_fp_str).to_path_buf(),
                                 self.with_header,
                                 &self.bedrmodargs,
                                 &header,
@@ -1174,7 +1184,7 @@ impl ModBamPileup {
                         } else {
                             debug!("using standard file writer");
                             Box::new(BedMethylWriter2::new(
-                                &Path::new(&out_fp_str).to_path_buf(),
+                                &Path::new(&out_bed_fp_str).to_path_buf(),
                                 self.with_header,
                                 &self.bedrmodargs,
                                 &header,
@@ -1473,68 +1483,35 @@ impl ModBamPileup {
                         workers.push(Box::new(worker))
                     } else {
                         if self.bedrmodargs.enabled() {
-                            if let Some(bayes_threshold) =
-                                self.bedrmodargs.bayes_percentile
-                            {
-                                master_progress.suspend(|| {
-                                    info_once!(
-                                        "enabling Bayes modscore calculation \
-                                         with bedRMod option, using \
-                                         {bayes_threshold} percentile"
-                                    )
-                                });
-                                let worker = DnaPileupWorker::<
-                                    BayesModScore,
-                                    BayesScoreMatrix<CountsMatrix>,
-                                    2,
-                                    true,
-                                    true,
-                                >::new(
-                                    &in_bam_fp,
-                                    ref_fasta,
-                                    false,
-                                    base_thresholds,
-                                    motif_bases,
-                                    dna_mod_option,
-                                    self.allow_non_primary,
-                                    mod_codes.clone(),
-                                    per_mod_thresholds.clone(),
-                                    edge_filter.as_ref(),
-                                    0,
-                                    self.max_depth,
-                                    bayes_threshold,
-                                )?;
-                                workers.push(Box::new(worker))
-                            } else {
-                                master_progress.suspend(|| {
-                                    info_once!(
-                                        "enabling modscore calculation with \
-                                         bedRMod option"
-                                    )
-                                });
-                                let worker = DnaPileupWorker::<
-                                    DynamicModScore,
-                                    KlScoreMatrix<CountsMatrix>,
-                                    2,
-                                    true,
-                                    true,
-                                >::new(
-                                    &in_bam_fp,
-                                    ref_fasta,
-                                    false,
-                                    base_thresholds,
-                                    motif_bases,
-                                    dna_mod_option,
-                                    self.allow_non_primary,
-                                    mod_codes.clone(),
-                                    per_mod_thresholds.clone(),
-                                    edge_filter.as_ref(),
-                                    0,
-                                    self.max_depth,
-                                    0f32,
-                                )?;
-                                workers.push(Box::new(worker))
-                            }
+                            master_progress.suspend(|| {
+                                info_once!(
+                                    "enabling Bayes modscore and KL-modscore \
+                                     with bedRMod option, using {} percentile",
+                                    self.bedrmodargs.bayes_percentile
+                                )
+                            });
+                            let worker = DnaPileupWorker::<
+                                DynamicModScore,
+                                ModScoreWideMatrix<CountsMatrix>,
+                                2,
+                                true,
+                                true,
+                            >::new(
+                                &in_bam_fp,
+                                ref_fasta,
+                                false,
+                                base_thresholds,
+                                motif_bases,
+                                dna_mod_option,
+                                self.allow_non_primary,
+                                mod_codes.clone(),
+                                per_mod_thresholds.clone(),
+                                edge_filter.as_ref(),
+                                0,
+                                self.max_depth,
+                                self.bedrmodargs.bayes_percentile,
+                            )?;
+                            workers.push(Box::new(worker));
                         } else {
                             let worker = DnaPileupWorker::<
                                 Dynamic,
@@ -1726,7 +1703,6 @@ impl ModBamPileup {
         master_progress.suspend(|| {
             info!("Done, processed {rows_processed} rows.");
         });
-        tid_progress.finish_and_clear();
 
         source.join().expect("source thread paniced");
         for (i, worker_thread) in handles.into_iter().enumerate() {
@@ -1734,6 +1710,32 @@ impl ModBamPileup {
         }
         aggregator.join().expect("aggregator theread paniced");
 
+        if self.bedrmodargs.enabled() {
+            master_progress.suspend(|| info!("calculating final scores"));
+            let intermediate_outpath = format!("{}.bed", self.out_bed);
+            let out_path = format!("{}.bedrmod", self.out_bed);
+            let (min_max_coverages, min_max_quals) = writer.get_min_maxes();
+            let mod_codes = self
+                .modified_bases
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|x| x.mod_code)
+                .unique()
+                .sorted()
+                .collect::<Vec<ModCodeRepr>>();
+            self.bedrmodargs.calculate_final_scores(
+                intermediate_outpath,
+                out_path,
+                self.bgzf,
+                &mod_codes,
+                &min_max_coverages,
+                &min_max_quals,
+                &master_progress,
+            )?;
+        }
+
+        tid_progress.finish_and_clear();
         Ok(())
     }
 }
