@@ -1,6 +1,10 @@
 use std::{
-    assert_eq, cmp::Ordering, collections::HashMap, marker::PhantomData,
-    ops::Range, path::PathBuf,
+    assert_eq,
+    cmp::Ordering,
+    collections::HashMap,
+    marker::PhantomData,
+    ops::{Mul, Range},
+    path::PathBuf,
 };
 
 use anyhow::{anyhow, bail};
@@ -2758,7 +2762,7 @@ impl<'a, I: Iterator<Item = PileupFeatureCounts2>> AddsKlModScores<'a, I> {
             panic!("score must be finite, got {}", score);
         }
 
-        let score = score.clamp(0.0, 1.0);
+        let score = score.clamp(0.0, 1.0).mul(1000f32);
         half::f16::from_f32(score).to_bits()
     }
 
@@ -3264,7 +3268,8 @@ impl<
             })
             .sum::<f64>();
         let existence_probability = (-log_prob_none.exp_m1()).clamp(0.0, 1.0);
-        let score = half::f16::from_f64(existence_probability).to_bits();
+        let score =
+            half::f16::from_f64(existence_probability.mul(1000f64)).to_bits();
 
         (code, position, score, max_mod_prob_qual)
     }

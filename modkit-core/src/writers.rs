@@ -114,12 +114,13 @@ impl<T: Write> BedMethylWriter2<T> {
     ) -> (Vec<u16>, Vec<u8>, Vec<ModCodeRepr>) {
         let mod_codes = modified_bases_options
             .iter()
-            .map(|x| x.mod_code)
-            .unique()
+            .map(|x| (x.primary_base, x.mod_code))
             .sorted()
+            .map(|(_, c)| c)
             .collect::<Vec<ModCodeRepr>>();
         let min_max_coverage = vec![0u16; mod_codes.len() * 2];
         let min_max_max_prob = vec![0u8; mod_codes.len() * 2];
+        debug!("modcodes={mod_codes:?}");
         (min_max_coverage, min_max_max_prob, mod_codes)
     }
 }
@@ -148,7 +149,7 @@ impl BedMethylWriter2<BufWriter<std::io::Stdout>> {
                     anyhow!("--modified-bases required for --bedrmod")
                 })?;
             let bedrmod_header =
-                bed_rmod_args.header(&header, modified_bases_options)?;
+                bed_rmod_args.header(&header, modified_bases_options, false)?;
             writer.write(bedrmod_header.as_bytes())?;
         }
 
@@ -194,7 +195,7 @@ impl BedMethylWriter2<ParCompress<Bgzf>> {
                     anyhow!("--modified-bases required for --bedrmod")
                 })?;
             let bedrmod_header =
-                bed_rmod_args.header(&header, modified_bases_options)?;
+                bed_rmod_args.header(&header, modified_bases_options, false)?;
             writer.write(bedrmod_header.as_bytes())?;
         }
         let buff = Cursor::new(vec![0u8; 1 << 20]);
@@ -247,7 +248,7 @@ impl BedMethylWriter2<BufWriter<File>> {
                     anyhow!("--modified-bases required for --bedrmod")
                 })?;
             let bedrmod_header =
-                bed_rmod_args.header(&header, modified_bases_options)?;
+                bed_rmod_args.header(&header, modified_bases_options, false)?;
             writer.write(bedrmod_header.as_bytes())?;
         }
         let (min_max_coverage, min_max_max_probs, mod_codes) =
@@ -316,6 +317,19 @@ pub fn bedrmod_bedmethyl_header() -> String {
     bedmethyl_header_op(
         "coverage",
         &["score_bayesian", "score_kl", "max_pred_qual"],
+    )
+}
+
+pub fn bedrmod_bedmethyl_header_wide() -> String {
+    bedmethyl_header_op(
+        "coverage",
+        &[
+            "score_bayesian",
+            "score_kl",
+            "score_native",
+            "kl_frequency_delta",
+            "max_pred_qual",
+        ],
     )
 }
 
@@ -530,7 +544,7 @@ impl MultipleMotifBedmethylWriter<BufWriter<std::io::Stdout>> {
                     anyhow!("--modified-bases required for --bedrmod")
                 })?;
             let bedrmod_header =
-                bed_rmod_args.header(&header, modified_bases_options)?;
+                bed_rmod_args.header(&header, modified_bases_options, false)?;
             writer.write(bedrmod_header.as_bytes())?;
         }
 
@@ -572,7 +586,7 @@ impl MultipleMotifBedmethylWriter<BufWriter<File>> {
                     anyhow!("--modified-bases required for --bedrmod")
                 })?;
             let bedrmod_header =
-                bed_rmod_args.header(&header, modified_bases_options)?;
+                bed_rmod_args.header(&header, modified_bases_options, false)?;
             writer.write(bedrmod_header.as_bytes())?;
         }
 
@@ -610,7 +624,7 @@ impl MultipleMotifBedmethylWriter<ParCompress<Bgzf>> {
                     anyhow!("--modified-bases required for --bedrmod")
                 })?;
             let bedrmod_header =
-                bed_rmod_args.header(&header, modified_bases_options)?;
+                bed_rmod_args.header(&header, modified_bases_options, false)?;
             writer.write(bedrmod_header.as_bytes())?;
         }
 

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::ops::Add;
 
 use anyhow::anyhow;
@@ -8,14 +8,14 @@ use indicatif::{MultiProgress, ProgressIterator};
 use itertools::Itertools;
 use linear_map::LinearMap;
 use log::warn;
-use rust_htslib::bam;
+use rust_htslib::bam::{self, HeaderView};
 use rustc_hash::FxHashMap;
 
 use crate::mod_base_code::{
     DnaBase, ModCodeRepr, ModifiedBasesOptions, RNA_CODES_TO_MODOMICS_NAMES,
 };
 use crate::util::get_ticker;
-use crate::writers::bedrmod_bedmethyl_header;
+use crate::writers::{bedrmod_bedmethyl_header, bedrmod_bedmethyl_header_wide};
 
 #[derive(Args, Clone, Debug)]
 pub(crate) struct BedRModArgs {
@@ -116,9 +116,14 @@ impl BedRModArgs {
         &self,
         bam_header: &bam::HeaderView,
         modified_base_options: &[ModifiedBasesOptions],
+        wide: bool,
     ) -> anyhow::Result<String> {
         if self.skip_metadata {
-            return Ok(bedrmod_bedmethyl_header());
+            return Ok(if wide {
+                bedrmod_bedmethyl_header_wide()
+            } else {
+                bedrmod_bedmethyl_header()
+            });
         }
         let user_modomics_codes: FxHashMap<ModifiedBasesOptions, String> =
             self.parse_user_modomics_codes()?;
@@ -186,7 +191,7 @@ impl BedRModArgs {
 
         let empty = "".to_string();
         let command_line = std::env::args().collect::<Vec<String>>().join(" ");
-        let header_lines = vec![
+        let mut header_lines = vec![
             make_header_line("fileformat", "bedRModv2"),
             make_header_line("organism", self.organism.as_str()),
             make_header_line(
@@ -232,8 +237,13 @@ impl BedRModArgs {
                     .unwrap_or_else(|| &empty)
                     .as_str(),
             ),
-            bedrmod_bedmethyl_header(),
         ];
+        if wide {
+            header_lines.push(bedrmod_bedmethyl_header_wide())
+        } else {
+            header_lines.push(bedrmod_bedmethyl_header());
+        }
+
         let header = header_lines.join("\n");
         Ok(header)
     }
@@ -243,11 +253,18 @@ impl BedRModArgs {
         path: P,
         out_path: P,
         bgzf: bool,
-        mod_codes: &[ModCodeRepr],
+        bam_header: &HeaderView,
+        modified_base_options: &[ModifiedBasesOptions],
         min_max_coverage: &[u16],
         min_max_max_qual: &[u8],
         master_progress: &MultiProgress,
     ) -> anyhow::Result<()> {
+        let mod_codes = modified_base_options
+            .iter()
+            .map(|x| (x.primary_base, x.mod_code))
+            .sorted()
+            .map(|(_, c)| c)
+            .collect::<Vec<ModCodeRepr>>();
         let min_max_cov_log2 = min_max_coverage
             .iter()
             .map(|x| ((*x) as f32).add(1f32).log2())
@@ -320,6 +337,7 @@ impl BedRModArgs {
             pub score_kl: f64,
             pub score_native: f64,
             pub kl_frequency_delta: f64,
+            pub max_pred_qual: u32,
         }
 
         let reader = open_maybe_bgzf(path, bgzf)?;
@@ -328,22 +346,45 @@ impl BedRModArgs {
             .has_headers(false)
             .comment(Some(b'#'))
             .from_reader(reader);
+        let bedrmod_header =
+            self.header(&bam_header, modified_base_options, true)?;
+        let mut writer = BufWriter::new(File::create(out_path)?);
+        writer.write(bedrmod_header.as_bytes())?;
+
         let mut csv_writer = csv::WriterBuilder::new()
             .delimiter(b'\t')
-            .has_headers(true)
-            .from_writer(BufWriter::new(File::create(out_path)?));
+            .has_headers(false)
+            .from_writer(writer);
 
         let mut mod_idx = 0usize;
         let pb =
             master_progress.add(get_ticker().with_message("finalizing scores"));
-        for result in
-            csv_reader.deserialize::<BedMethylRecord>().progress_with(pb)
-        {
+        let mut curr_pos = None;
+        let mut record_iter =
+            csv_reader.deserialize::<BedMethylRecord>().progress_with(pb);
+        'records: loop {
+            let Some(result) = record_iter.next() else {
+                break 'records;
+            };
             let record = result?;
-            let this_mod = ModCodeRepr::parse(&record.name)
-                .expect("should be a valid mod code");
-            let curr_mod = mod_codes[mod_idx];
-            assert_eq!(curr_mod, this_mod);
+            let this_mod = ModCodeRepr::parse(&record.name)?;
+            match curr_pos {
+                Some((p, strand))
+                    if p == record.chrom_start && record.strand == strand =>
+                {
+                    assert_eq!(
+                        mod_codes[mod_idx], this_mod,
+                        "modcodes={mod_codes:?}, {p}"
+                    );
+                    // do nothing, we're at the same position
+                }
+                Some(_) | None => {
+                    curr_pos = Some((record.chrom_start, record.strand));
+                    let mod_idx_start =
+                        mod_codes.iter().position(|x| *x == this_mod).unwrap();
+                    mod_idx = mod_idx_start;
+                }
+            }
             let min_cov = min_max_cov_log2[mod_idx] as f64;
             let max_cov = min_max_cov_log2[mod_idx + mod_codes.len()] as f64;
             let min_rank = min_max_rank[mod_idx] as f64;
@@ -353,16 +394,17 @@ impl BedRModArgs {
             let frequency = record.percent_modified / 100f64;
             let rank = Self::qual_to_rank(record.max_pred_qual as u8);
 
-            let std_coverage = Self::min_max_std(coverage, min_cov, max_cov);
+            let std_coverage =
+                Self::min_max_std(coverage.add(1f64).log2(), min_cov, max_cov);
             let std_rank = Self::min_max_std(rank, min_rank, max_rank);
-            let score_native = 0.3333f64 * std_coverage
-                + 0.3333f64 * frequency
-                + 0.3333f64 * std_rank;
+            let score_native = 0.3333f64 * std_coverage.clamp(0f64, 1f64)
+                + 0.3333f64 * frequency.clamp(0f64, 1f64)
+                + 0.3333f64 * std_rank.clamp(0f64, 1f64);
             let wide_record = WideBedMethylRecord {
                 chrom: record.chrom,
                 chrom_start: record.chrom_start,
                 chrom_end: record.chrom_end,
-                name: curr_mod.to_string(),
+                name: this_mod.to_string(),
                 score: record.score,
                 strand: record.strand,
                 thick_start: record.thick_start,
@@ -380,13 +422,12 @@ impl BedRModArgs {
                 score_bayesian: record.score_bayesian,
                 score_kl: record.score_kl,
                 score_native,
-                kl_frequency_delta: (record.score_kl - frequency),
+                kl_frequency_delta: ((record.score_kl / 1000f64) - frequency)
+                    * 100f64,
+                max_pred_qual: record.max_pred_qual,
             };
             csv_writer.serialize(wide_record)?;
-            mod_idx += 1;
-            if mod_idx >= mod_codes.len() {
-                mod_idx = 0usize;
-            }
+            mod_idx = mod_idx.saturating_add(1);
         }
         Ok(())
     }

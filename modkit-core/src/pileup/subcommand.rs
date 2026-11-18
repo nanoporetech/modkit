@@ -1490,6 +1490,7 @@ impl ModBamPileup {
                                     self.bedrmodargs.bayes_percentile
                                 )
                             });
+                            debug!("mod_codes={mod_codes:?}");
                             let worker = DnaPileupWorker::<
                                 DynamicModScore,
                                 ModScoreWideMatrix<CountsMatrix>,
@@ -1715,20 +1716,12 @@ impl ModBamPileup {
             let intermediate_outpath = format!("{}.bed", self.out_bed);
             let out_path = format!("{}.bedrmod", self.out_bed);
             let (min_max_coverages, min_max_quals) = writer.get_min_maxes();
-            let mod_codes = self
-                .modified_bases
-                .as_ref()
-                .unwrap()
-                .iter()
-                .map(|x| x.mod_code)
-                .unique()
-                .sorted()
-                .collect::<Vec<ModCodeRepr>>();
             self.bedrmodargs.calculate_final_scores(
                 intermediate_outpath,
                 out_path,
                 self.bgzf,
-                &mod_codes,
+                &header,
+                self.modified_bases.as_ref().unwrap(),
                 &min_max_coverages,
                 &min_max_quals,
                 &master_progress,
