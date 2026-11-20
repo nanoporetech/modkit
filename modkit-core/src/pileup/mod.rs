@@ -40,6 +40,10 @@ impl PileupFeatureCounts2 {
         self.filtered_coverage > 0
     }
 
+    pub(super) fn has_coverage(&self) -> bool {
+        (self.filtered_coverage.saturating_add(self.n_filtered)) > 0u16
+    }
+
     pub(super) fn add(&mut self, other: &Self) {
         assert_eq!(self.position, other.position, "{:?} =/= {:?}", self, other);
         assert_eq!(self.raw_strand, other.raw_strand);

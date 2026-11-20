@@ -329,6 +329,7 @@ pub fn bedrmod_bedmethyl_header_wide() -> String {
             "score_native",
             "kl_frequency_delta",
             "max_pred_qual",
+            "rank",
         ],
     )
 }

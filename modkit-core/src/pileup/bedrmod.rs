@@ -271,7 +271,7 @@ impl BedRModArgs {
             .collect::<Vec<f32>>();
         let min_max_rank = min_max_max_qual
             .iter()
-            .map(|q| Self::qual_to_rank(*q))
+            .map(|q| Self::qual_to_rank(*q) as f64)
             .collect::<Vec<f64>>();
 
         #[derive(Debug, Clone, serde::Deserialize)]
@@ -338,6 +338,7 @@ impl BedRModArgs {
             pub score_native: f64,
             pub kl_frequency_delta: f64,
             pub max_pred_qual: u32,
+            pub rank: u8,
         }
 
         let reader = open_maybe_bgzf(path, bgzf)?;
@@ -396,7 +397,7 @@ impl BedRModArgs {
 
             let std_coverage =
                 Self::min_max_std(coverage.add(1f64).log2(), min_cov, max_cov);
-            let std_rank = Self::min_max_std(rank, min_rank, max_rank);
+            let std_rank = Self::min_max_std(rank as f64, min_rank, max_rank);
             let score_native = 0.3333f64 * std_coverage.clamp(0f64, 1f64)
                 + 0.3333f64 * frequency.clamp(0f64, 1f64)
                 + 0.3333f64 * std_rank.clamp(0f64, 1f64);
@@ -425,6 +426,7 @@ impl BedRModArgs {
                 kl_frequency_delta: ((record.score_kl / 1000f64) - frequency)
                     * 100f64,
                 max_pred_qual: record.max_pred_qual,
+                rank,
             };
             csv_writer.serialize(wide_record)?;
             mod_idx = mod_idx.saturating_add(1);
@@ -432,39 +434,39 @@ impl BedRModArgs {
         Ok(())
     }
 
-    fn qual_to_rank(qual: u8) -> f64 {
+    fn qual_to_rank(qual: u8) -> u8 {
         if qual < 217u8 {
-            0f64
+            0u8
         } else if qual == 217u8 {
-            1f64
+            1u8
         } else if qual <= 220u8 {
-            2f64
+            2u8
         } else if qual <= 222u8 {
-            3f64
+            3u8
         } else if qual <= 225u8 {
-            4f64
+            4u8
         } else if qual <= 227u8 {
-            5f64
+            5u8
         } else if qual <= 230u8 {
-            6f64
+            6u8
         } else if qual <= 232u8 {
-            7f64
+            7u8
         } else if qual <= 235u8 {
-            8f64
+            8u8
         } else if qual <= 238u8 {
-            9f64
+            9u8
         } else if qual <= 240u8 {
-            10f64
+            10u8
         } else if qual <= 243u8 {
-            11f64
+            11u8
         } else if qual <= 245u8 {
-            12f64
+            12u8
         } else if qual <= 248u8 {
-            13f64
+            13u8
         } else if qual <= 250u8 {
-            14f64
+            14u8
         } else {
-            15f64
+            15u8
         }
     }
 
