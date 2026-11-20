@@ -1490,7 +1490,6 @@ impl ModBamPileup {
                                     self.bedrmodargs.bayes_percentile
                                 )
                             });
-                            debug!("mod_codes={mod_codes:?}");
                             let worker = DnaPileupWorker::<
                                 DynamicModScore,
                                 ModScoreWideMatrix<CountsMatrix>,

@@ -2476,7 +2476,7 @@ impl<
         self.quals[first_qual as usize] =
             self.quals[first_qual as usize].saturating_add(1);
         let mut total = 1usize;
-        let mut max_mod_prob_qual = 0u8;
+        let mut max_mod_prob_qual = first_qual;
         loop {
             if let Some((c, p, q)) = self.mod_quals.next().copied() {
                 if c == code && position == p {
