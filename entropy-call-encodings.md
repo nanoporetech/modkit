@@ -325,6 +325,15 @@ alone with the explicit original cutoff reproduced the combined track from
 the three-mode run. An independent single-m BAM retaining the original m
 probabilities reproduced both pooled 5mc tracks with the same cutoff.
 
+To measure the effect of the new option directly, we compared the combined
+track from each call order on the original BAM at the same cutoff. In
+cerebellum, 437 of 561 shared windows changed by more than 0.000001 bits
+per CpG (258 increased and 179 decreased). The median absolute change
+among those 437 windows was 0.1113 bits per CpG. In whole blood, 372 of
+525 shared windows changed (222 increased and 150 decreased), with a
+median absolute change of 0.0794 bits per CpG among the 372. One additional
+blood window met coverage with pooling and has no paired score difference.
+
 At one cerebellum read position, the m/h ML bytes were 34 and 161. Their
 decoded probabilities sum to exactly 0.765625. The pooled caller accepts
 that modified-C state at 0.671875. The four-CpG window containing this
