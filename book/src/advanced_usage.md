@@ -1428,10 +1428,15 @@ Output Options:
           Omit windows with zero entropy
 
 Filtering Options:
-      --pool-before-calling
+      --pool-before-calling [<PRECISION>]
           Sum probabilities before confidence calling in the grouped modes.
           Combined uses P(5mC) + P(5hmC), and 5mc groups P(5hmC) with P(C). Use
           the original BAM's thresholds. Coverage can vary across modes
+
+          Possible values:
+          - exact: Use the exact sum of the decoded probabilities (default)
+          - bam:   Encode and decode pooled probabilities as BAM ML bytes before
+            calling
 
       --no-filtering
           Do not perform any filtering, include all mod base calls in output

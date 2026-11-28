@@ -14,7 +14,9 @@ use modkit_logging::init_logging;
 
 use crate::command_utils::parse_per_mod_thresholds;
 use crate::entropy::writers::{EntropyWriter, RegionsWriter, WindowsWriter};
-use crate::entropy::{process_entropy_window, CallEncoding, SlidingWindows};
+use crate::entropy::{
+    process_entropy_window, CallEncoding, PoolingPrecision, SlidingWindows,
+};
 use crate::mod_base_code::DnaBase;
 use crate::monoid::Moniod;
 use crate::motifs::motif_bed::RegexMotif;
@@ -74,8 +76,8 @@ pub struct MethylationEntropy {
     /// Combined uses P(5mC) + P(5hmC), and 5mc groups P(5hmC) with P(C).
     /// Use the original BAM's thresholds. Coverage can vary across modes.
     #[clap(help_heading = "Filtering Options")]
-    #[arg(long)]
-    pool_before_calling: bool,
+    #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "exact", value_name = "PRECISION")]
+    pool_before_calling: Option<PoolingPrecision>,
     /// Only used with `--regions`, prefix files in output directory with this
     /// string.
     #[clap(help_heading = "Output Options")]
@@ -241,10 +243,16 @@ impl MethylationEntropy {
 
         let encodings = self.entropy_mode.encodings();
         let pool_before_calling = self.pool_before_calling;
-        if pool_before_calling && self.entropy_mode != EntropyMode::Standard {
+        if let Some(precision) = pool_before_calling
+            .filter(|_| self.entropy_mode != EntropyMode::Standard)
+        {
+            let precision = match precision {
+                PoolingPrecision::Exact => "exact sums",
+                PoolingPrecision::Bam => "BAM ML precision",
+            };
             info!(
-                "pooling original cytosine probabilities in memory before \
-                 calling"
+                "pooling original cytosine probabilities in memory using \
+                 {precision} before calling"
             );
         }
 

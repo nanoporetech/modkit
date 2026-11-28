@@ -65,7 +65,17 @@ modkit entropy --in-bam reads.bam --ref reference.fa --cpg \
 
 Automatic thresholds are estimated once from the original input probabilities. To use a fixed cutoff, add `--filter-threshold 0.80`. Threshold overrides apply to the resulting states. Use `--mod-threshold m:VALUE` for modified C in pooled `combined` mode or for 5mC in pooled `5mc` mode, including when the BAM uses numeric modification codes. An h-specific cutoff applies when h is a separate state. The canonical group uses the canonical cutoff.
 
-Each pooled mode applies the filtered-position and minimum-coverage rules to its own calls. Read counts and eligible windows can therefore differ between tracks. The in-memory calculation uses the exact sum of the decoded ML probabilities. A converted BAM stores the sum in one byte, which can shift a borderline call when that BAM is read again.
+Each pooled mode applies the filtered-position and minimum-coverage rules to its own calls. Read counts and eligible windows can therefore differ between tracks.
+
+The bare flag (or `--pool-before-calling=exact`) uses the exact sum of the decoded ML probabilities. Choose `--pool-before-calling=bam` to reproduce the probability precision of a converted BAM. Modkit encodes each explicit grouped modification probability as one ML byte, decodes its midpoint in memory, and calculates the canonical probability from the rounded values. For example, an exact modified-C probability of 0.765625 becomes 0.767578125 and passes a cutoff of 0.766 with BAM precision. Inferred canonical calls retain probability 1.
+
+For the equivalent of `adjust-mods --convert h m` followed by `entropy` on a joint m/h input, use the same numerical cutoff in both workflows. An independently estimated percentile on the converted BAM can give a different cutoff.
+
+```bash
+modkit entropy --in-bam reads.bam --ref reference.fa --cpg \
+  --entropy-mode combined --pool-before-calling=bam \
+  --filter-threshold 0.671875 -o combined.bedgraph
+```
 
 ### Output schema
 

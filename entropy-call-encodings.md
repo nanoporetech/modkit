@@ -1,10 +1,10 @@
 # Review notes for cytosine call encodings in Modkit entropy
 
 The change adds `--entropy-mode standard|5mc|combined|all` and
-`--pool-before-calling` to `modkit entropy`. A single original modBAM can
+`--pool-before-calling[=exact|bam]` to `modkit entropy`. A single original modBAM can
 produce three tracks. By default the command groups the original confidence
 calls. The optional flag groups the decoded probabilities in memory and then
-calls each encoding. The implementation and
+calls each encoding with exact probabilities or BAM ML-byte precision. The implementation and
 the baseline comparison use upstream commit
 `5cecc3fb3a9336068d9e3c68d5c08d678153dd2c` (Modkit 0.6.4).
 
@@ -54,6 +54,17 @@ separate state. Automatic sampling uses the original input distribution
 once across the requested modes. Missing calls and confidence failures
 within each encoding follow the existing wildcard rules.
 
+The bare pooling flag uses exact probabilities. With
+`--pool-before-calling=bam`, Modkit first sums the probabilities in each
+grouped modification state. For each explicit probability `p`, it uses
+its ML encoder to obtain the byte `min(255, floor(256 × p))` and its
+decoder to retrieve `(byte + 0.5) / 256`. The canonical probability is
+the residual after decoding. Inferred canonical calls and missing
+modification states have no stored ML byte. On joint letter-coded m/h
+inputs this gives the combined caller the same probabilities as
+`adjust-mods --convert h m` followed by reading the converted BAM. Use the
+same numerical thresholds for that comparison.
+
 Each encoding builds its own read-pattern frequencies before computing
 Shannon entropy. A wildcard contributes fractional counts to the compatible
 patterns in that encoding. For instance, with C, m, and h observed at one
@@ -80,6 +91,9 @@ The main code changes are in the following files.
   [entropy/subcommand.rs](modkit-core/src/entropy/subcommand.rs).
 - The shared code-to-state mapping, exact summation, confidence calling
   and window pattern accumulation are in [entropy/mod.rs](modkit-core/src/entropy/mod.rs).
+- The in-memory precision option and the MM/ML reader share the same midpoint
+  decoder. The in-memory option and BAM writer also use the existing
+  `prob_to_qual` encoder. [ML probability conversion](modkit-core/src/mod_bam.rs)
 - Window and region writers open the selected paths, write complete rows and
   report final flush errors in [entropy/writers.rs](modkit-core/src/entropy/writers.rs).
 - The executable-level regression tests generate and index a small modBAM in a
@@ -130,19 +144,24 @@ include every coverage-eligible window, including those zeros.
 
 ## Portable regression tests
 
-The full workspace run passed 188 tests with zero failures. Fourteen existing
-tests were marked ignored. All seven encoding CLI tests and both core tests
-for state mapping and pooled calling ran. The optimized binary built
+The complete workspace rerun passed 190 tests with zero failures and 14
+existing tests marked ignored.
+All eight encoding CLI tests and three core tests for state mapping,
+pooling precision and confidence calling passed. The optimized binary built
 successfully and the repository's CI formatter, nightly-2025-09-04, passed
 its workspace check. An earlier run failed the existing
 `test_repair_regression`, whose comparison keys records by read name even
 when two alignments share that name. Both BAMs had matching alignment
 multisets. The repair test passed in isolation and in the full rerun.
+The existing `test_pileup_no_filt` and `test_pileup_with_header` write to
+the same temporary filename. A concurrent run hit that collision during
+BAM-precision validation. The full-suite command below runs the tests
+serially.
 
 ```bash
 cargo test --locked -p modkit --test test_entropy --test test_entropy_encodings
 cargo test --locked -p mod_kit --lib entropy::
-cargo test --locked --workspace
+RUST_TEST_THREADS=1 cargo test --locked --workspace
 ```
 
 The integration fixture contains eight reads spanning five CpGs, which form
@@ -161,6 +180,7 @@ read has a single ambiguous CpG and one read has five ambiguous CpGs.
 | Output collisions | A missing output directory argument, a file used as a directory, and an existing destination without `--force` return errors. The pre-existing file survives the collision check. `--force` replaces it. |
 | Modification identity | Core unit tests cover SAM letters, both numeric equivalents, and preservation of other modification codes. |
 | Exact sums and the cutoff boundary | In a second version of the fixture the ambiguous observations have m/h ML bytes 34 and 161. Their exact sum of 0.765625 passes a cutoff of 0.765625 and fails at 0.766. A one-byte BAM round trip would decode the sum as 0.767578125. |
+| BAM precision at a cutoff | The tests physically convert the fixture, index the BAM, and compare its native entropy scores, coordinates and read counts with both `combined` and `all` on the original input. Bytes 34 and 161 yield a newly accepted modified call at 0.766. Bytes 58 and 25 yield a newly filtered canonical call at 0.671875. Core tests cover stored ML bytes 0 and 255, a sum of one, implicit canonical calls and missing modification states. |
 | Mode-specific coverage and regional scores | With the second fixture at 0.671875 the standard track retains seven reads, and both pooled tracks retain eight. With minimum coverage eight, only the pooled tracks report the two windows. Their regional scores and read counts agree with the individual runs and the expected pattern frequencies. |
 
 The repository specifies Rust 1.90.0 and ignores `Cargo.lock`. When resolving
@@ -363,6 +383,62 @@ Both call orders use this regional summarizer. The statistical median can
 be calculated from the eligible window scores with zero-entropy windows
 included. The independent checks above verified those individual scores
 and their read counts.
+
+## Validation of BAM precision against converted BAMs
+
+For each original 100-kb pilot, stock Modkit 0.6.4 wrote a fresh
+`adjust-mods --convert h m` BAM. Both BAMs passed `samtools quickcheck`,
+were indexed and retained every alignment (557 cerebellum and 558 blood).
+Stock `entropy` ran twice on each converted file. The feature ran directly
+on the original file in both `combined` and `all` modes. Every command
+used the original input's fixed numerical cutoff, four CpGs in at most
+50 bp, minimum coverage 10, and at most two filtered positions per read.
+The reference sequence yielded 567 candidate windows per tissue.
+
+| Pilot | Fixed cutoff | Emitted by both | Skipped by both | Window read-count mismatches | Scores within 0.000001 bits per CpG | Largest absolute difference, single combined mode (bits per CpG) |
+|---|---:|---:|---:|---:|---:|---:|
+| Cerebellum | 0.671875 | 561 | 6 | 0 | 561 / 561 | 0.00000015 |
+| Whole blood | 0.751953125 | 526 | 41 | 0 | 526 / 526 | 0.00000018 |
+
+Chromosome, start, end and strand matched for every emitted window. The
+combined track from `all` also matched stock within the same tolerance at
+every window (largest differences 0.00000012 and 0.00000016 bits per CpG).
+The previously identified cerebellum window starting at 20,016,991 now
+has 47 reads and 0.0634696 bits per CpG in both workflows. The exact-sum
+control still gives 49 reads and 0.03593154 bits per CpG for that window.
+
+The single combined command and stock printed identical scores at 422 of
+561 cerebellum windows and 432 of 526 blood windows. Two stock runs on the
+same physical BAM printed identical scores at 419 and 423 windows,
+respectively. Native entropy accumulates fractional pattern weights and
+entropy terms in single precision using hash-map iteration order. The
+largest stock-to-stock differences were 0.00000015 and 0.00000012 bits per
+CpG. The comparison therefore records both strict equality and absolute
+error.
+
+An independent Python/pysam check computed the converted ML byte from each
+pair of original bytes as `min(255, m_byte + h_byte + 1)` and compared it
+with the actual byte in the stock-converted BAM at the same read and CpG.
+All 49,437 cerebellum and 61,899 blood observations in the candidate CpGs
+matched exactly. Independently constructing each read pattern, applying
+the coverage rules and enumerating wildcard completions reproduced all
+1,087 eligible scores within 0.000001 bits per CpG.
+
+For a fixed-cutoff comparison on a joint m/h modBAM, `modkit-stock` below
+is the upstream executable and `modkit-fork` is this branch. Use
+`T=0.751953125` for the blood pilot.
+
+```bash
+T=0.671875
+settings=(--ref reference.fa --regions pilot.bed --cpg --num-positions 4
+          --window-size 50 --min-coverage 10 --max-filtered-positions 2
+          --filter-threshold "$T" --threads 2 --io-threads 2 --header)
+modkit-stock adjust-mods original.bam converted.bam --convert h m --ff
+samtools index converted.bam
+modkit-stock entropy --in-bam converted.bam "${settings[@]}" -o stock/
+modkit-fork entropy --in-bam original.bam "${settings[@]}" \
+  --entropy-mode combined --pool-before-calling=bam -o in_memory/
+```
 
 ## Runtime and memory of default calling on the cerebellum pilot
 

@@ -18,7 +18,9 @@ use rustc_hash::FxHashMap;
 
 use crate::entropy::methylation_entropy::calc_me_entropy;
 use crate::errs::{MkError, MkResult};
-use crate::mod_bam::{BaseModCall, BaseModProbs, ModBaseInfo};
+use crate::mod_bam::{
+    prob_to_qual, qual_to_prob, BaseModCall, BaseModProbs, ModBaseInfo,
+};
 use crate::mod_base_code::{
     DnaBase, ModCodeRepr, HYDROXY_METHYL_CYTOSINE, METHYL_CYTOSINE,
 };
@@ -34,6 +36,14 @@ pub mod subcommand;
 mod writers;
 
 type BaseAndPosition = (DnaBase, u64);
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(super) enum PoolingPrecision {
+    /// Use the exact sum of the decoded probabilities (default).
+    Exact,
+    /// Encode and decode pooled probabilities as BAM ML bytes before calling.
+    Bam,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum CallEncoding {
@@ -75,6 +85,7 @@ impl CallEncoding {
         caller: &MultipleThresholdModCaller,
         base: DnaBase,
         probs: &BaseModProbs,
+        precision: PoolingPrecision,
     ) -> BaseModCall {
         if matches!(self, Self::Standard) || base != DnaBase::C {
             return caller.call(&base, probs);
@@ -83,6 +94,15 @@ impl CallEncoding {
         for (&code, &prob) in probs.iter_probs() {
             if let Some(state) = self.modified_state(code) {
                 *grouped.entry(state).or_default() += prob;
+            }
+        }
+        if precision == PoolingPrecision::Bam {
+            for prob in grouped.values_mut() {
+                // An absent or inferred modification has no ML byte. Even
+                // an explicitly stored byte of zero decodes above zero.
+                if *prob > 0.0 {
+                    *prob = qual_to_prob(f32::from(prob_to_qual(*prob)));
+                }
             }
         }
         // BaseModProbs infers canonical mass as one minus the modified mass.
@@ -1556,6 +1576,7 @@ fn process_bam_fp(
     caller: Arc<MultipleThresholdModCaller>,
     io_threads: usize,
     call_encodings: &[CallEncoding],
+    precision: PoolingPrecision,
 ) -> anyhow::Result<Vec<Vec<Message>>> {
     let mut reader = bam::IndexedReader::from_path(bam_fp)?;
     reader.set_threads(io_threads)?;
@@ -1627,7 +1648,11 @@ fn process_bam_fp(
                         let mod_calls = aligned
                             .clone()
                             .map(|(key, probs)| {
-                                (key, encoding.call(&caller, key.0, probs))
+                                (
+                                    key,
+                                    encoding
+                                        .call(&caller, key.0, probs, precision),
+                                )
                             })
                             .collect();
                         messages.push(Message::new(
@@ -1655,13 +1680,16 @@ pub(super) fn process_entropy_window(
     caller: Arc<MultipleThresholdModCaller>,
     bam_fps: &[PathBuf],
     encodings: &[CallEncoding],
-    pool_before_calling: bool,
+    pool_before_calling: Option<PoolingPrecision>,
 ) -> anyhow::Result<Vec<EntropyCalculation>> {
     let reader = bam::IndexedReader::from_path(&bam_fps[0])?;
     drop(reader);
 
-    let call_encodings =
-        if pool_before_calling { encodings } else { &[CallEncoding::Standard] };
+    let call_encodings = if pool_before_calling.is_some() {
+        encodings
+    } else {
+        &[CallEncoding::Standard]
+    };
     let results = bam_fps
         .into_par_iter()
         .map(|fp| {
@@ -1671,6 +1699,7 @@ pub(super) fn process_entropy_window(
                 caller.clone(),
                 io_threads,
                 call_encodings,
+                pool_before_calling.unwrap_or(PoolingPrecision::Exact),
             )
         })
         .collect::<Vec<_>>();
@@ -1704,7 +1733,7 @@ pub(super) fn process_entropy_window(
         }
     }
 
-    if pool_before_calling {
+    if pool_before_calling.is_some() {
         // These calls already carry their final labels.
         Ok(windows_by_encoding
             .iter()
@@ -1768,7 +1797,7 @@ impl BedRegion {
 
 #[cfg(test)]
 mod entropy_mod_tests {
-    use crate::entropy::{BedRegion, CallEncoding};
+    use crate::entropy::{BedRegion, CallEncoding, PoolingPrecision};
     use crate::mod_bam::{BaseModCall, BaseModProbs};
     use crate::mod_base_code::{
         DnaBase, ModCodeRepr, HYDROXY_METHYL_CYTOSINE, METHYL_CYTOSINE,
@@ -1788,17 +1817,18 @@ mod entropy_mod_tests {
             [(m, 0.134765625), (h, 0.630859375)].into_iter().collect(),
             false,
         );
+        let exact = PoolingPrecision::Exact;
         assert_eq!(
-            CallEncoding::Combined.call(&call, DnaBase::C, &probs),
+            CallEncoding::Combined.call(&call, DnaBase::C, &probs, exact),
             BaseModCall::Filtered
         );
         assert_eq!(
-            CallEncoding::FiveMc.call(&call, DnaBase::C, &probs),
+            CallEncoding::FiveMc.call(&call, DnaBase::C, &probs, exact),
             BaseModCall::Canonical(0.865234375)
         );
         let pass = MultipleThresholdModCaller::new_passthrough();
         assert_eq!(
-            CallEncoding::Combined.call(&pass, DnaBase::C, &probs),
+            CallEncoding::Combined.call(&pass, DnaBase::C, &probs, exact),
             BaseModCall::Modified(0.765625, METHYL_CYTOSINE)
         );
 
@@ -1810,18 +1840,60 @@ mod entropy_mod_tests {
         let implicit = BaseModProbs::new_inferred_canonical([m, h].iter());
         for mode in [CallEncoding::Combined, CallEncoding::FiveMc] {
             assert_eq!(
-                mode.call(&call, DnaBase::C, &other),
+                mode.call(&call, DnaBase::C, &other, exact),
                 BaseModCall::Modified(0.75, f)
             );
             assert_eq!(
-                mode.call(&call, DnaBase::C, &implicit),
+                mode.call(&call, DnaBase::C, &implicit, exact),
                 BaseModCall::Canonical(1.0)
             );
             assert_eq!(
-                mode.call(&pass, DnaBase::A, &probs),
+                mode.call(&pass, DnaBase::A, &probs, exact),
                 pass.call(&DnaBase::A, &probs)
             );
         }
+    }
+
+    #[test]
+    fn bam_pooling_handles_ml_endpoints_and_unreported_modifications() {
+        let caller = MultipleThresholdModCaller::new_passthrough();
+        let call = |probs: &BaseModProbs| {
+            CallEncoding::Combined.call(
+                &caller,
+                DnaBase::C,
+                probs,
+                PoolingPrecision::Bam,
+            )
+        };
+        let m = METHYL_CYTOSINE;
+        let h = HYDROXY_METHYL_CYTOSINE;
+        for (pm, ph, expected) in [
+            // Two explicit ML zeros decode to positive midpoints.
+            (1.0 / 512.0, 1.0 / 512.0, BaseModCall::Canonical(509.0 / 512.0)),
+            // A sum of one is written as ML 255.0
+            (
+                401.0 / 512.0,
+                111.0 / 512.0,
+                BaseModCall::Modified(511.0 / 512.0, m),
+            ),
+            // An unreported m contributes zero to a lone encoded h.
+            (0.0, 401.0 / 512.0, BaseModCall::Modified(401.0 / 512.0, m)),
+        ] {
+            let probs = BaseModProbs::new(
+                [(m, pm), (h, ph)].into_iter().collect(),
+                false,
+            );
+            assert_eq!(call(&probs), expected);
+        }
+        let inferred = BaseModProbs::new_inferred_canonical([m, h].iter());
+        assert_eq!(call(&inferred), BaseModCall::Canonical(1.0));
+        let other = BaseModProbs::new(
+            [(m, 0.0), (h, 0.0), (ModCodeRepr::Code('f'), 1.0 / 512.0)]
+                .into_iter()
+                .collect(),
+            false,
+        );
+        assert_eq!(call(&other), BaseModCall::Canonical(511.0 / 512.0));
     }
 
     #[test]

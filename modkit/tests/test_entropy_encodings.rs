@@ -361,6 +361,61 @@ fn exact_pooling_preserves_the_ml_cutoff_boundary() {
 }
 
 #[test]
+fn bam_pooling_matches_entropy_on_a_converted_bam() {
+    for (ml, cutoff, rounded_reads) in [
+        // Rounding makes combined modified C pass this cutoff.
+        ([34, 161], "0.766", "8"),
+        // Canonical C falls from 0.671875 to 0.669921875 and is filtered.
+        ([58, 25], "0.671875", "7"),
+    ] {
+        let fixture = fixture_with_ambiguous_ml(ml);
+        let dir = fixture.path();
+        let threshold = ["--filter-threshold", cutoff];
+        rewrite_bam(
+            dir,
+            "adjust-mods",
+            "reads.bam",
+            "converted.bam",
+            &["--convert", "h", "m"],
+        );
+        let stock = success(run_entropy(dir, "converted.bam", &threshold, &[]));
+        let single = success(run_entropy(
+            dir,
+            "reads.bam",
+            &threshold,
+            &["--entropy-mode", "combined", "--pool-before-calling=bam"],
+        ));
+        success(run_entropy(
+            dir,
+            "reads.bam",
+            &threshold,
+            &[
+                "--entropy-mode",
+                "all",
+                "--pool-before-calling=bam",
+                "-o",
+                "all",
+            ],
+        ));
+        let all = fs::read_to_string(dir.join("all/combined_windows.bedgraph"))
+            .unwrap();
+        for output in [&single, &all] {
+            assert_eq!(output.lines().count(), 3);
+            for (expected, got) in
+                stock.lines().skip(1).zip_eq(output.lines().skip(1))
+            {
+                let expected = expected.split('\t').collect_vec();
+                let got = got.split('\t').collect_vec();
+                assert_eq!(&got[..3], &expected[..3]);
+                assert_eq!(&got[4..], &expected[4..]);
+                assert_eq!(got[5], rounded_reads);
+                close(got[3], expected[3].parse().unwrap());
+            }
+        }
+    }
+}
+
+#[test]
 fn compare_with_entropy_on_rewritten_bams() {
     let fixture = fixture();
     let dir = fixture.path();
