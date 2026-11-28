@@ -18,7 +18,7 @@ use rustc_hash::FxHashMap;
 
 use crate::entropy::methylation_entropy::calc_me_entropy;
 use crate::errs::{MkError, MkResult};
-use crate::mod_bam::{BaseModCall, ModBaseInfo};
+use crate::mod_bam::{BaseModCall, BaseModProbs, ModBaseInfo};
 use crate::mod_base_code::{
     DnaBase, ModCodeRepr, HYDROXY_METHYL_CYTOSINE, METHYL_CYTOSINE,
 };
@@ -69,9 +69,30 @@ impl CallEncoding {
             _ => Some(code),
         }
     }
+
+    fn call(
+        self,
+        caller: &MultipleThresholdModCaller,
+        base: DnaBase,
+        probs: &BaseModProbs,
+    ) -> BaseModCall {
+        if matches!(self, Self::Standard) || base != DnaBase::C {
+            return caller.call(&base, probs);
+        }
+        let mut grouped = FxHashMap::default();
+        for (&code, &prob) in probs.iter_probs() {
+            if let Some(state) = self.modified_state(code) {
+                *grouped.entry(state).or_default() += prob;
+            }
+        }
+        // BaseModProbs infers canonical mass as one minus the modified mass.
+        // Omitting h in 5mc therefore adds its probability to canonical C.
+        let probs = BaseModProbs::new(grouped, probs.inferred_unmodified);
+        caller.call(&base, &probs)
+    }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum GenomeWindow {
     CombineStrands {
         interval: Range<u64>,
@@ -600,6 +621,7 @@ impl GenomeWindow {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct GenomeWindows {
     chrom_id: u32,
     entropy_windows: Vec<GenomeWindow>,
@@ -1533,7 +1555,8 @@ fn process_bam_fp(
     fetch_definition: FetchDefinition,
     caller: Arc<MultipleThresholdModCaller>,
     io_threads: usize,
-) -> anyhow::Result<Vec<Message>> {
+    call_encodings: &[CallEncoding],
+) -> anyhow::Result<Vec<Vec<Message>>> {
     let mut reader = bam::IndexedReader::from_path(bam_fp)?;
     reader.set_threads(io_threads)?;
     reader.fetch(fetch_definition)?;
@@ -1563,7 +1586,8 @@ fn process_bam_fp(
             }
         });
 
-    let mut messages = Vec::new();
+    let mut messages_by_encoding =
+        call_encodings.iter().map(|_| Vec::new()).collect_vec();
     for (modbase_info, record, name) in record_iter {
         match ReadBaseModProfile::process_record(
             &record,
@@ -1587,29 +1611,32 @@ fn process_bam_fp(
                     } else {
                         Strand::Positive
                     };
-                    let mod_calls = position_calls
-                        .into_iter()
-                        .filter_map(|p| {
-                            match (p.ref_position, p.alignment_strand) {
-                                (Some(ref_pos), Some(aln_strand)) => {
-                                    Some((p, ref_pos, aln_strand))
-                                }
-                                _ => None,
-                            }
-                        })
-                        .map(|(p, ref_pos, _alignment_strand)| {
-                            let mod_base_call = caller
-                                .call(&p.canonical_base, &p.base_mod_probs);
-                            ((p.canonical_base, ref_pos as u64), mod_base_call)
-                        })
-                        .collect::<FxHashMap<BaseAndPosition, BaseModCall>>();
-                    let msg = Message::new(
-                        mod_calls,
-                        record.reference_start(),
-                        record.reference_end(),
-                        strand,
-                    );
-                    messages.push(msg);
+                    let aligned = position_calls.iter().filter_map(|p| {
+                        p.ref_position.zip(p.alignment_strand).map(
+                            |(pos, _)| {
+                                (
+                                    (p.canonical_base, pos as u64),
+                                    &p.base_mod_probs,
+                                )
+                            },
+                        )
+                    });
+                    for (&encoding, messages) in
+                        call_encodings.iter().zip_eq(&mut messages_by_encoding)
+                    {
+                        let mod_calls = aligned
+                            .clone()
+                            .map(|(key, probs)| {
+                                (key, encoding.call(&caller, key.0, probs))
+                            })
+                            .collect();
+                        messages.push(Message::new(
+                            mod_calls,
+                            record.reference_start(),
+                            record.reference_end(),
+                            strand,
+                        ));
+                    }
                 }
             }
             Err(e) => {
@@ -1617,21 +1644,24 @@ fn process_bam_fp(
             }
         };
     }
-    Ok(messages)
+    Ok(messages_by_encoding)
 }
 
 pub(super) fn process_entropy_window(
-    mut entropy_windows: GenomeWindows,
+    entropy_windows: GenomeWindows,
     min_coverage: u32,
     max_filtered_positions: usize,
     io_threads: usize,
     caller: Arc<MultipleThresholdModCaller>,
     bam_fps: &[PathBuf],
     encodings: &[CallEncoding],
+    pool_before_calling: bool,
 ) -> anyhow::Result<Vec<EntropyCalculation>> {
     let reader = bam::IndexedReader::from_path(&bam_fps[0])?;
     drop(reader);
 
+    let call_encodings =
+        if pool_before_calling { encodings } else { &[CallEncoding::Standard] };
     let results = bam_fps
         .into_par_iter()
         .map(|fp| {
@@ -1640,25 +1670,32 @@ pub(super) fn process_entropy_window(
                 entropy_windows.get_fetch_definition(),
                 caller.clone(),
                 io_threads,
+                call_encodings,
             )
         })
-        .collect::<Vec<anyhow::Result<Vec<Message>>>>();
+        .collect::<Vec<_>>();
 
+    // Copy only empty window definitions when encodings need distinct calls.
+    let mut windows_by_encoding = vec![entropy_windows; call_encodings.len()];
     for message_result in results {
         match message_result {
-            Ok(messages) => {
-                for message in messages {
-                    entropy_windows.entropy_windows.par_iter_mut().for_each(
-                        |window| {
-                            window.add_read_to_patterns(
-                                &message.mod_calls,
-                                message.reference_start,
-                                message.reference_end,
-                                message.strand,
-                                max_filtered_positions,
-                            )
-                        },
-                    );
+            Ok(messages_by_encoding) => {
+                for (windows, messages) in
+                    windows_by_encoding.iter_mut().zip_eq(messages_by_encoding)
+                {
+                    for message in messages {
+                        windows.entropy_windows.par_iter_mut().for_each(
+                            |window| {
+                                window.add_read_to_patterns(
+                                    &message.mod_calls,
+                                    message.reference_start,
+                                    message.reference_end,
+                                    message.strand,
+                                    max_filtered_positions,
+                                )
+                            },
+                        );
+                    }
                 }
             }
             Err(e) => {
@@ -1667,14 +1704,24 @@ pub(super) fn process_entropy_window(
         }
     }
 
-    // Each encoding reads the same retained read patterns and coverage
-    // counters.
-    Ok(encodings
-        .iter()
-        .map(|&encoding| {
-            entropy_windows.entropy_calculation(min_coverage, encoding)
-        })
-        .collect())
+    if pool_before_calling {
+        // These calls already carry their final labels.
+        Ok(windows_by_encoding
+            .iter()
+            .map(|windows| {
+                windows
+                    .entropy_calculation(min_coverage, CallEncoding::Standard)
+            })
+            .collect())
+    } else {
+        Ok(encodings
+            .iter()
+            .map(|&encoding| {
+                windows_by_encoding[0]
+                    .entropy_calculation(min_coverage, encoding)
+            })
+            .collect())
+    }
 }
 
 #[derive(new, Debug)]
@@ -1722,9 +1769,60 @@ impl BedRegion {
 #[cfg(test)]
 mod entropy_mod_tests {
     use crate::entropy::{BedRegion, CallEncoding};
+    use crate::mod_bam::{BaseModCall, BaseModProbs};
     use crate::mod_base_code::{
-        ModCodeRepr, HYDROXY_METHYL_CYTOSINE, METHYL_CYTOSINE,
+        DnaBase, ModCodeRepr, HYDROXY_METHYL_CYTOSINE, METHYL_CYTOSINE,
     };
+    use crate::threshold_mod_caller::MultipleThresholdModCaller;
+
+    #[test]
+    fn pooled_calls_apply_thresholds_to_the_resulting_states() {
+        let call = MultipleThresholdModCaller::new(
+            Default::default(),
+            [(METHYL_CYTOSINE, 0.8), (HYDROXY_METHYL_CYTOSINE, 0.6)].into(),
+            0.671875,
+        );
+        let m = ModCodeRepr::ChEbi(27551);
+        let h = ModCodeRepr::ChEbi(76792);
+        let probs = BaseModProbs::new(
+            [(m, 0.134765625), (h, 0.630859375)].into_iter().collect(),
+            false,
+        );
+        assert_eq!(
+            CallEncoding::Combined.call(&call, DnaBase::C, &probs),
+            BaseModCall::Filtered
+        );
+        assert_eq!(
+            CallEncoding::FiveMc.call(&call, DnaBase::C, &probs),
+            BaseModCall::Canonical(0.865234375)
+        );
+        let pass = MultipleThresholdModCaller::new_passthrough();
+        assert_eq!(
+            CallEncoding::Combined.call(&pass, DnaBase::C, &probs),
+            BaseModCall::Modified(0.765625, METHYL_CYTOSINE)
+        );
+
+        let f = ModCodeRepr::Code('f');
+        let other = BaseModProbs::new(
+            [(m, 0.0625), (h, 0.0625), (f, 0.75)].into_iter().collect(),
+            false,
+        );
+        let implicit = BaseModProbs::new_inferred_canonical([m, h].iter());
+        for mode in [CallEncoding::Combined, CallEncoding::FiveMc] {
+            assert_eq!(
+                mode.call(&call, DnaBase::C, &other),
+                BaseModCall::Modified(0.75, f)
+            );
+            assert_eq!(
+                mode.call(&call, DnaBase::C, &implicit),
+                BaseModCall::Canonical(1.0)
+            );
+            assert_eq!(
+                mode.call(&pass, DnaBase::A, &probs),
+                pass.call(&DnaBase::A, &probs)
+            );
+        }
+    }
 
     #[test]
     fn encode_called_modifications() {

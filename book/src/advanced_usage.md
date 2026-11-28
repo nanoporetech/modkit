@@ -1339,13 +1339,13 @@ Options:
           across all input mod-BAMs
 
       --entropy-mode <ENTROPY_MODE>
-          Encode read patterns after confidence filtering. All modes share the
-          original modification calls, filtered positions and window coverage
+          Select the cytosine states used for read-pattern entropy. By default,
+          group the original confidence-filtered calls
 
           Possible values:
           - standard: Use the original Modkit modification calls
-          - 5mc:      Group called 5hmC with canonical C
-          - combined: Group called 5mC and 5hmC together
+          - 5mc:      Group 5hmC with canonical C
+          - combined: Group 5mC and 5hmC together
           - all:      Write all three encodings to an output directory
 
           [default: standard]
@@ -1428,6 +1428,11 @@ Output Options:
           Omit windows with zero entropy
 
 Filtering Options:
+      --pool-before-calling
+          Sum probabilities before confidence calling in the grouped modes.
+          Combined uses P(5mC) + P(5hmC), and 5mc groups P(5hmC) with P(C). Use
+          the original BAM's thresholds. Coverage can vary across modes
+
       --no-filtering
           Do not perform any filtering, include all mod base calls in output
 

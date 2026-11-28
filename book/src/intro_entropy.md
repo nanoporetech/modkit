@@ -28,20 +28,20 @@ modkit entropy --in-bam ${mod_bam} \
 
 For a single encoding, omitting `-o` writes windows to stdout.
 
-### Grouping called 5mC and 5hmC
+### Grouping 5mC and 5hmC
 
 `--entropy-mode` controls how Modkit represents calls in each read's methylation pattern.
-Modkit calls each position using the original modBAM probabilities and the usual confidence thresholds.
-It then applies the selected encoding to the retained reads and computes pattern entropy in bits per motif position.
+By default, Modkit calls each position using the original modBAM probabilities and the usual confidence thresholds.
+It then groups the accepted labels and computes read-pattern entropy in bits per motif position.
 
 | Mode | States for a C/5mC/5hmC input |
 |------|-------------------------------|
 | `standard` (default) | Canonical C, 5mC, and 5hmC each have a distinct label. |
 | `5mc` | 5mC has its own label. Canonical C and 5hmC share a label. |
 | `combined` | Canonical C has its own label. 5mC and 5hmC share a label. |
-| `all` | Calculate all three encodings from the same read patterns. |
+| `all` | Write each of the three encodings in a single invocation. |
 
-For example, a 5mC probability of 0.55 and a 5hmC probability of 0.40 both fall below a fixed cutoff of 0.80. That position contributes a wildcard (`*`) in every encoding. Each encoding uses the usual fractional allocation of wildcards across compatible patterns. The two cytosine encodings recognize SAM codes `m` and `h` and their numeric ChEBI equivalents, 27551 and 76792. Additional modification codes keep their own labels and can introduce additional states.
+For example, a 5mC probability of 0.55 and a 5hmC probability of 0.40 both fall below a fixed cutoff of 0.80. Under default calling that position contributes a wildcard (`*`) in every encoding. Each encoding uses the usual fractional allocation of wildcards across compatible patterns. The two cytosine encodings recognize SAM codes `m` and `h` and their numeric ChEBI equivalents, 27551 and 76792. Additional modification codes keep their own labels and can introduce additional states.
 
 ```bash
 modkit entropy --in-bam reads.bam --ref reference.fa --cpg \
@@ -52,7 +52,20 @@ The directory contains `standard_windows.bedgraph`, `5mc_windows.bedgraph`, and 
 Passing `--regions regions.bed` also writes `standard_regions.bed`, `5mc_regions.bed`, and `combined_regions.bed`. With `--regions --prefix sample`, each filename begins with `sample_`.
 Use `--force` to replace existing outputs in `all` mode.
 
-Coverage and retained-read counts are shared across encodings. With `--drop-zeros`, each window file omits its own zero-entropy rows. Regional summaries still include those windows.
+By default, coverage and retained-read counts are shared across encodings. With `--drop-zeros`, each window file omits its own zero-entropy rows. Regional summaries still include those windows.
+
+#### Pooling probabilities before calling
+
+Add `--pool-before-calling` to apply confidence filtering to the grouped probabilities in memory. In `combined` mode, Modkit adds P(5mC) and P(5hmC) for each read at each site. In the example above the sum is 0.95, so the position passes as modified at a cutoff of 0.80. In `5mc` mode, P(5mC) competes with P(C) + P(5hmC). Any additional modified states retain their own probabilities. Standard mode uses the original states.
+
+```bash
+modkit entropy --in-bam reads.bam --ref reference.fa --cpg \
+  --entropy-mode all --pool-before-calling -o pooled_entropy/
+```
+
+Automatic thresholds are estimated once from the original input probabilities. To use a fixed cutoff, add `--filter-threshold 0.80`. Threshold overrides apply to the resulting states. Use `--mod-threshold m:VALUE` for modified C in pooled `combined` mode or for 5mC in pooled `5mc` mode, including when the BAM uses numeric modification codes. An h-specific cutoff applies when h is a separate state. The canonical group uses the canonical cutoff.
+
+Each pooled mode applies the filtered-position and minimum-coverage rules to its own calls. Read counts and eligible windows can therefore differ between tracks. The in-memory calculation uses the exact sum of the decoded ML probabilities. A converted BAM stores the sum in one byte, which can shift a borderline call when that BAM is read again.
 
 ### Output schema
 

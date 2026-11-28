@@ -34,10 +34,10 @@ use crate::util::{
 enum EntropyMode {
     /// Use the original Modkit modification calls.
     Standard,
-    /// Group called 5hmC with canonical C.
+    /// Group 5hmC with canonical C.
     #[value(name = "5mc")]
     FiveMc,
-    /// Group called 5mC and 5hmC together.
+    /// Group 5mC and 5hmC together.
     Combined,
     /// Write all three encodings to an output directory.
     All,
@@ -66,10 +66,16 @@ pub struct MethylationEntropy {
     #[clap(help_heading = "Output Options")]
     #[arg(short = 'o', long, required_if_eq("entropy_mode", "all"))]
     out_bed: Option<PathBuf>,
-    /// Encode read patterns after confidence filtering. All modes share the
-    /// original modification calls, filtered positions and window coverage.
+    /// Select the cytosine states used for read-pattern entropy. By default,
+    /// group the original confidence-filtered calls.
     #[arg(long, value_enum, default_value = "standard")]
     entropy_mode: EntropyMode,
+    /// Sum probabilities before confidence calling in the grouped modes.
+    /// Combined uses P(5mC) + P(5hmC), and 5mc groups P(5hmC) with P(C).
+    /// Use the original BAM's thresholds. Coverage can vary across modes.
+    #[clap(help_heading = "Filtering Options")]
+    #[arg(long)]
+    pool_before_calling: bool,
     /// Only used with `--regions`, prefix files in output directory with this
     /// string.
     #[clap(help_heading = "Output Options")]
@@ -234,6 +240,13 @@ impl MethylationEntropy {
         }
 
         let encodings = self.entropy_mode.encodings();
+        let pool_before_calling = self.pool_before_calling;
+        if pool_before_calling && self.entropy_mode != EntropyMode::Standard {
+            info!(
+                "pooling original cytosine probabilities in memory before \
+                 calling"
+            );
+        }
 
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(self.threads)
@@ -394,6 +407,7 @@ impl MethylationEntropy {
                                     threshold_caller.clone(),
                                     &bam_fps,
                                     encodings,
+                                    pool_before_calling,
                                 )
                             })
                             .collect::<Vec<_>>();

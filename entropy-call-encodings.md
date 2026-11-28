@@ -1,8 +1,10 @@
 # Review notes for cytosine call encodings in Modkit entropy
 
-The change adds `--entropy-mode standard|5mc|combined|all` to `modkit entropy`.
-It measures how the same reads look when called 5hmC has its own label, shares
-a label with canonical C, or shares a label with 5mC. The implementation and
+The change adds `--entropy-mode standard|5mc|combined|all` and
+`--pool-before-calling` to `modkit entropy`. A single original modBAM can
+produce three tracks. By default the command groups the original confidence
+calls. The optional flag groups the decoded probabilities in memory and then
+calls each encoding. The implementation and
 the baseline comparison use upstream commit
 `5cecc3fb3a9336068d9e3c68d5c08d678153dd2c` (Modkit 0.6.4).
 
@@ -10,9 +12,9 @@ the baseline comparison use upstream commit
 
 Modkit reads the original MM/ML tags, estimates its usual thresholds or accepts
 explicit thresholds, and calls each observed position. It applies its existing
-read-spanning, filtered-position, and minimum-coverage rules. All requested
-encodings use the resulting calls and read membership. Under automatic
-filtering the BAM sampling step is shared as well.
+read-spanning, filtered-position, and minimum-coverage rules. With the
+default call order all requested encodings use the same calls and read
+membership. Both call orders share the original threshold sampling step.
 
 | Original call | `standard` | `5mc` | `combined` |
 |---|---|---|---|
@@ -32,9 +34,25 @@ modification. [SAM optional fields specification](https://samtools.github.io/hts
 
 For example, a read can assign probabilities of 0.05 to C, 0.55 to 5mC, and
 0.40 to 5hmC. With a uniform cutoff of 0.80 the original caller filters this
-position. Every encoding receives a wildcard. Adding 0.55 and 0.40 before
-calling would produce a passing modified-C call at 0.95. The fork implements
-the first interpretation, which lets each mode use exactly the same coverage.
+position. Every default encoding receives a wildcard. With
+`--pool-before-calling`, combined mode adds 0.55 and 0.40 before calling and
+produces a passing modified-C call at 0.95.
+
+| Encoding with `--pool-before-calling` | Probabilities entering the confidence caller on joint C/m/h data |
+|---|---|
+| `standard` | P(C), P(m), P(h) |
+| `5mc` | P(C) + P(h), P(m) |
+| `combined` | P(C), P(m) + P(h) |
+
+P(C) is the residual after accounting for all modification codes. Other
+modifications remain distinct. Dropping only h from the modified classes in
+`5mc` transfers its mass to the residual canonical class. For example,
+additional 5-formylcytosine probability continues to compete separately.
+The grouped m state uses the threshold for `m`, including when input codes
+use ChEBI identifiers. A threshold on `h` applies wherever h remains a
+separate state. Automatic sampling uses the original input distribution
+once across the requested modes. Missing calls and confidence failures
+within each encoding follow the existing wildcard rules.
 
 Each encoding builds its own read-pattern frequencies before computing
 Shannon entropy. A wildcard contributes fractional counts to the compatible
@@ -50,7 +68,7 @@ position for three states and 1 bit per position for two states.
 | Step | Implementation |
 |---|---|
 | 1. Select the encodings | The CLI expands the requested mode into an ordered list. The default is `standard`. `all` selects standard, 5mc, then combined. |
-| 2. Call and select reads once | Each indexed window batch uses the existing BAM reader, threshold caller and pattern accumulator. Reads, strand handling, wildcards, and per-position coverage are established before the calculation branches. The existing indexed batches can overlap, and automatic threshold estimation is a separate sampling step. |
+| 2. Decode each read once per batch | Each existing indexed window batch reads and aligns modifications from each BAM once. In default mode one call set supplies all encodings. With probability pooling, each requested encoding receives its own call set and window coverage counters from the same decoded positions. Indexed batches can overlap and automatic threshold estimation is a separate sampling step. |
 | 3. Encode the retained patterns | A per-window map assigns symbols to observed modification codes. Codes that share a state in the selected encoding get the same symbol. Canonical calls use the existing canonical symbol and filtered calls use the existing wildcard. |
 | 4. Calculate window and regional results | Each selected encoding passes its patterns to the existing entropy calculation. Each region receives its own summary of the window scores for that encoding. Results retain the existing column order and floating-point precision. |
 | 5. Write one track per encoding | Single-mode genome output supports stdout or a file. All-mode output uses a directory. Output buffers are flushed explicitly and write errors propagate to the command. The new multi-file path checks for existing destinations before opening the first file and uses exclusive creation unless `--force` is set. |
@@ -60,8 +78,8 @@ The main code changes are in the following files.
 
 - The CLI, output layout and dispatch of each result to its writer are in
   [entropy/subcommand.rs](modkit-core/src/entropy/subcommand.rs).
-- The code-to-state mapping and reuse of retained `GenomeWindow` read
-  patterns are in [entropy/mod.rs](modkit-core/src/entropy/mod.rs).
+- The shared code-to-state mapping, exact summation, confidence calling
+  and window pattern accumulation are in [entropy/mod.rs](modkit-core/src/entropy/mod.rs).
 - Window and region writers open the selected paths, write complete rows and
   report final flush errors in [entropy/writers.rs](modkit-core/src/entropy/writers.rs).
 - The executable-level regression tests generate and index a small modBAM in a
@@ -87,6 +105,13 @@ modkit entropy --in-bam reads.bam --ref reference.fa --cpg \
   --threads 8 --header -o region_results/
 ```
 
+To apply the original cutoff to the pooled probabilities on each read, run
+
+```bash
+modkit entropy --in-bam reads.bam --ref reference.fa --cpg \
+  --entropy-mode all --pool-before-calling --threads 8 --header -o pooled_results/
+```
+
 | Invocation | Output |
 |---|---|
 | Omitted mode or `--entropy-mode standard` | Native window output to stdout or `-o FILE`. With `--regions`, the usual windows and region files. |
@@ -96,17 +121,23 @@ modkit entropy --in-bam reads.bam --ref reference.fa --cpg \
 
 Window columns are chromosome, zero-based start, exclusive end, entropy,
 strand and number of retained reads. To compare tracks, join by chromosome,
-start, end and strand. With default zero handling, the keys and retained-read
-counts match across modes. With `--drop-zeros`, an encoding omits a window
-whose entropy is zero in that encoding. Regional statistics still include
-every coverage-eligible window, including those zeros.
+start, end and strand. When grouping existing calls with default zero handling,
+the keys and retained-read counts match across modes. Probability pooling
+can change which calls pass, which spanning reads contribute, and which
+windows pass minimum coverage. With `--drop-zeros`, an encoding omits a
+window whose entropy is zero in that encoding. Regional statistics still
+include every coverage-eligible window, including those zeros.
 
 ## Portable regression tests
 
-The full workspace run passed 185 tests with zero failures. Fourteen existing
-tests were marked ignored. All five new CLI tests and the new code-mapping
-unit test ran. The optimized binary built successfully and the repository's
-CI formatter, nightly-2025-09-04, passed its workspace check.
+The full workspace run passed 188 tests with zero failures. Fourteen existing
+tests were marked ignored. All seven encoding CLI tests and both core tests
+for state mapping and pooled calling ran. The optimized binary built
+successfully and the repository's CI formatter, nightly-2025-09-04, passed
+its workspace check. An earlier run failed the existing
+`test_repair_regression`, whose comparison keys records by read name even
+when two alignments share that name. Both BAMs had matching alignment
+multisets. The repair test passed in isolation and in the full rerun.
 
 ```bash
 cargo test --locked -p modkit --test test_entropy --test test_entropy_encodings
@@ -120,15 +151,17 @@ read has a single ambiguous CpG and one read has five ambiguous CpGs.
 
 | Check | Expected result |
 |---|---|
-| Fixed cutoff 0.80 | The read with five ambiguous CpGs is discarded. Seven reads contribute to both windows in all three encodings. |
+| Default call order, fixed cutoff 0.80 | The read with five ambiguous CpGs is discarded. Seven reads contribute to both windows in all three encodings. |
 | First window with a wildcard | The complete reads have one C, two m and three h calls at the variable CpG. The wildcard splits across its observed states. The three-state weights are proportional to 4, 7 and 10. The 5mc weights are 4.5 and 2.5, and the combined weights are 1.5 and 5.5. Each expected score is calculated from these weights and divided by four. |
 | Second window | Its variable CpG has four m and three h calls. Standard and 5mc retain that diversity. Combined entropy is zero. |
 | Write BAMs with `call-mods` and `adjust-mods`, then run default `entropy` | Calling at 0.80 before conversion reproduces the two window scores and seven retained reads for each encoding. Converting `h` to `m` on the original BAM first makes the eighth read pass both windows at the same cutoff. The portable test invokes these existing subcommands from the package under test. The pilot below also exercises a separately built upstream binary. |
 | Minimum coverage of seven | The first CpG has six valid calls. Exactly the second window passes in every output. |
-| Repeated BAM input and automatic filtering | The same fixture supplied twice produces one estimated threshold report and 14 retained reads per window in each encoding. |
+| Repeated BAM input and automatic filtering | The same fixture supplied twice produces one estimated threshold report in each invocation. The cutoff agrees between the two call orders. The default call order retains 14 reads per window in each encoding. |
 | Region output with a prefix and `--drop-zeros` | Standard and 5mc write two windows, combined writes one. All three summaries include both eligible windows and retain the same read counts. |
 | Output collisions | A missing output directory argument, a file used as a directory, and an existing destination without `--force` return errors. The pre-existing file survives the collision check. `--force` replaces it. |
 | Modification identity | Core unit tests cover SAM letters, both numeric equivalents, and preservation of other modification codes. |
+| Exact sums and the cutoff boundary | In a second version of the fixture the ambiguous observations have m/h ML bytes 34 and 161. Their exact sum of 0.765625 passes a cutoff of 0.765625 and fails at 0.766. A one-byte BAM round trip would decode the sum as 0.767578125. |
+| Mode-specific coverage and regional scores | With the second fixture at 0.671875 the standard track retains seven reads, and both pooled tracks retain eight. With minimum coverage eight, only the pooled tracks report the two windows. Their regional scores and read counts agree with the individual runs and the expected pattern frequencies. |
 
 The repository specifies Rust 1.90.0 and ignores `Cargo.lock`. When resolving
 from a fresh checkout for this review, two transitive dependencies required
@@ -148,7 +181,7 @@ estimation. Both executables logged an estimated C cutoff of 0.9941406 on
 the same small fixture with that flag. The new encodings use the existing
 caller under either invocation.
 
-## Validation on ONT data
+## Validation of default calling on ONT data
 
 Two indexed ONT modBAM subsets cover the same 100-kb interval on human
 chromosome 22. Both used four CpGs per window, a 50-bp maximum span, minimum
@@ -246,7 +279,7 @@ bits per CpG.
 We also tested the common two-command workflow that merges probabilities in
 the **original** BAM before calling. The first entropy run below reuses the
 original cutoff. The second estimates a new cutoff from the converted input.
-Both are compared with the fork's `combined` track.
+Both are compared with the fork's default call-first `combined` track.
 
 ```bash
 modkit adjust-mods original.bam raw.combined.bam --convert h m
@@ -269,7 +302,60 @@ bits per CpG. Adding m and h probabilities can change which bases pass or
 which state wins even at a fixed cutoff. Re-estimating the percentile on the
 converted BAM can also change which windows meet minimum coverage.
 
-## Runtime and memory on the cerebellum pilot
+## Validation of exact probability pooling
+
+The optimized binary ran `--entropy-mode all --pool-before-calling` on the
+two original ONT pilots. It estimated the original cutoff once per input.
+A separate Python/pysam calculation scanned the FASTA for four consecutive
+CpGs spanning at most 50 bp, obtaining 567 candidate windows per tissue.
+At each aligned site the validator expressed the decoded ML probabilities
+as integers in units of 1/512, added the probabilities in each encoding, and
+applied the inclusive cutoff. It handled both read orientations, excluded
+spanning reads with more than two unknown calls, required ten valid calls
+at each CpG, and enumerated compatible patterns for the entropy calculation.
+
+| Original input | Original cutoff | Standard windows | Pooled 5mc windows | Pooled combined windows |
+|---|---:|---:|---:|---:|
+| Cerebellum | 0.671875 | 561 | 561 | 561 |
+| Whole blood | 0.751953125 | 525 | 551 | 526 |
+
+All eligible coordinates and read counts matched exactly. Each of the 3,285
+window scores agreed within 0.000001 bits per CpG. Running pooled combined
+alone with the explicit original cutoff reproduced the combined track from
+the three-mode run. An independent single-m BAM retaining the original m
+probabilities reproduced both pooled 5mc tracks with the same cutoff.
+
+At one cerebellum read position, the m/h ML bytes were 34 and 161. Their
+decoded probabilities sum to exactly 0.765625. The pooled caller accepts
+that modified-C state at 0.671875. The four-CpG window containing this
+observation had 51 retained reads in both call orders. Its combined score
+changed from 0.168074 to 0.275700 bits per CpG.
+
+A stock `adjust-mods --convert h m` BAM stores the sum in a fresh ML byte.
+For this example the byte decodes to 0.767578125. We separately checked
+the stock scores against calculations using those one-byte probabilities.
+At the same original cutoff, exact pooling and the stock converted BAM
+reported the same sets of combined windows. The new in-memory scores and
+the stock scores differed by over 0.000001 bits per CpG at 178 of 561
+cerebellum windows and 33 of 526 whole-blood windows. The per-window read
+counts differed at 105 and 17 windows, respectively. The integer calculation
+reproduced both results from the original bytes by including the stock BAM
+encoding step only for that control.
+
+### Regional median in the upstream baseline
+
+The independent check also uncovered a pre-existing issue in the stock
+regional summary. Upstream commit `5cecc3f` passes scores in genomic order
+to a percentile function that expects sorted values. Its `median_entropy`
+field therefore reflects the middle window by coordinate (or the average of
+the two middle windows). For example, the 561 cerebellum standard scores
+have a median of 0.16973849 and the stock summary reports 0.9075823.
+Both call orders use this regional summarizer. The statistical median can
+be calculated from the eligible window scores with zero-entropy windows
+included. The independent checks above verified those individual scores
+and their read counts.
+
+## Runtime and memory of default calling on the cerebellum pilot
 
 The optimized executable ran on the 100-kb interval with the chromosome 22
 reference sequence, two compute threads and two BAM I/O threads. Each timing
@@ -289,3 +375,14 @@ all-mode runs reproduced the validated window and regional output to within
 62,499 bytes. The command reads the original BAM throughout and writes its
 result tables directly. These measurements cover a small region on a shared
 Linux host. Genome-wide elapsed time and peak memory are still unmeasured.
+
+## Runtime and memory with probability pooling
+
+The same 100-kb cerebellum comparison was repeated with
+`--pool-before-calling` on every invocation. The median of three warm-cache
+rounds was 2.46 seconds for all three tracks together and 6.12 seconds
+for three sequential single-mode commands (2.49×). Median peak resident
+memory was 299.1 MiB for the combined invocation and 299.2 MiB for the
+largest single-mode process. Window coordinates and read counts matched
+the validated run in every round. The largest absolute difference in any
+timed window or regional entropy field was 0.0000008 bits per CpG.
