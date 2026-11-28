@@ -471,3 +471,46 @@ memory was 299.1 MiB for the combined invocation and 299.2 MiB for the
 largest single-mode process. Window coordinates and read counts matched
 the validated run in every round. The largest absolute difference in any
 timed window or regional entropy field was 0.0000008 bits per CpG.
+
+## Timing BAM precision at fixed cutoffs
+
+Each 100-kb pilot ran on the optimized executable built from commit
+`530e002`. The table gives median elapsed seconds over 12 warm-cache
+rounds after one excluded warm-up per workflow. Each round used the same
+chromosome 22 reference, four-CpG windows, a 50-bp maximum span, minimum
+coverage 10, and up to two filtered positions per read. The cutoff was
+0.671875 for cerebellum and 0.751953125 for whole blood.
+
+| Workflow | Cerebellum (s) | Whole blood (s) |
+|---|---:|---:|
+| Combined, group the original confidence calls | 1.931 | 2.254 |
+| Combined, exact probability pooling | 1.995 | 2.497 |
+| Combined, BAM-precision probability pooling | 2.011 | 2.325 |
+| Native entropy step on the converted BAM alone | 2.008 | 2.304 |
+| Convert h to m, index the new BAM, and run native entropy | 4.049 | 6.834 |
+| All three tracks, exact probability pooling | 2.830 | 3.180 |
+| All three tracks, BAM-precision probability pooling | 2.918 | 3.034 |
+
+Exact and BAM-precision commands ran consecutively with each first in six
+rounds. Workflow groups rotated and the tissue order alternated. In the
+combined runs, rounding took longer in six of 12 cerebellum pairs and two
+of 12 blood pairs. The median percentage changes within pairs were +1.0%
+and −9.0% in wall time, and +0.1% and +0.4% in process CPU time.
+Median peak resident memory was about 299 MiB for both precisions.
+These timings include the effect of any calls that changed at the cutoff.
+
+Starting from an indexed original BAM, the complete conversion workflow
+took 2.01 times as long as in-memory BAM precision in cerebellum and
+2.94 times as long in blood. With an indexed converted BAM already
+available, the entropy step took about as long as in-memory BAM precision.
+For the complete workflow each repetition wrote a fresh BAM with the same
+optimized Modkit executable and indexed it with `samtools index -@ 2` before
+running native entropy. Timings ended at command completion. Result checks
+and temporary-file cleanup took place afterward.
+
+All workflows ran sequentially on the same shared Intel Xeon E5-2670 v3
+host, restricted to six cores on one socket. Entropy used two compute and
+two BAM I/O threads, and `adjust-mods` used two threads. Each timed result
+reproduced the validated coordinates and read counts for its own workflow.
+The largest absolute difference across timed combined scores was
+0.00000023 bits per CpG. The comparison covers these two pilot subsets.
