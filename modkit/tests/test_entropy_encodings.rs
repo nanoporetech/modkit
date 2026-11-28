@@ -52,16 +52,21 @@ fn fixture() -> TempDir {
 }
 
 fn entropy(dir: &Path, args: &[&str]) -> Output {
-    run_entropy(dir, &["--filter-threshold", "0.8"], args)
+    run_entropy(dir, "reads.bam", &["--filter-threshold", "0.8"], args)
 }
 
-fn run_entropy(dir: &Path, filtering: &[&str], args: &[&str]) -> Output {
+fn run_entropy(
+    dir: &Path,
+    bam: &str,
+    filtering: &[&str],
+    args: &[&str],
+) -> Output {
     Command::new(env!("CARGO_BIN_EXE_modkit"))
         .current_dir(dir)
         .args([
             "entropy",
             "--in-bam",
-            "reads.bam",
+            bam,
             "--ref",
             "ref.fa",
             "--cpg",
@@ -169,6 +174,7 @@ fn percentile_filtering_is_shared_across_encodings_and_inputs() {
     let dir = fixture.path();
     let output = run_entropy(
         dir,
+        "reads.bam",
         &["--filter-percentile", "0.2"],
         &["--in-bam", "reads.bam", "--entropy-mode", "all", "-o", "pooled"],
     );
@@ -193,6 +199,91 @@ fn percentile_filtering_is_shared_across_encodings_and_inputs() {
         assert!(rows.iter().all(|row| row.ends_with("\t+\t14")));
         close(rows[0].split('\t').nth(3).unwrap(), first);
     }
+}
+
+#[test]
+fn compare_with_entropy_on_rewritten_bams() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let rewrite = |command: &str, input: &str, output: &str, args: &[&str]| {
+        success(
+            Command::new(env!("CARGO_BIN_EXE_modkit"))
+                .current_dir(dir)
+                .args([
+                    command,
+                    input,
+                    output,
+                    "--ff",
+                    "--threads",
+                    "1",
+                    "--suppress-progress",
+                ])
+                .args(args)
+                .output()
+                .unwrap(),
+        );
+        bam::index::build(dir.join(output), None, bam::index::Type::Bai, 1)
+            .unwrap();
+    };
+
+    rewrite(
+        "call-mods",
+        "reads.bam",
+        "called.bam",
+        &["--filter-threshold", "0.8"],
+    );
+    rewrite(
+        "adjust-mods",
+        "called.bam",
+        "combined.bam",
+        &["--convert", "h", "m"],
+    );
+    rewrite("adjust-mods", "called.bam", "5mc.bam", &["--ignore", "h"]);
+    success(entropy(dir, &["--entropy-mode", "all", "-o", "all"]));
+    let zero = ["--filter-threshold", "0"];
+    // After hard calling, --ignore h maps original C, h and m calls to
+    // m probability bytes 0, 128 and 255. Only 255 should count as m.
+    let hard_m_only = ["--filter-threshold", "0", "--mod-threshold", "m:0.75"];
+    for (mode, bam, decoding) in [
+        ("standard", "called.bam", &zero[..]),
+        ("5mc", "5mc.bam", &hard_m_only[..]),
+        ("combined", "combined.bam", &zero[..]),
+    ] {
+        let default_entropy = success(run_entropy(dir, bam, decoding, &[]));
+        let grouped = fs::read_to_string(
+            dir.join(format!("all/{mode}_windows.bedgraph")),
+        )
+        .unwrap();
+        assert_eq!(default_entropy.lines().count(), 3);
+        for (rewritten_row, grouped_row) in
+            default_entropy.lines().skip(1).zip_eq(grouped.lines().skip(1))
+        {
+            let rewritten = rewritten_row.split('\t').collect_vec();
+            let grouped = grouped_row.split('\t').collect_vec();
+            assert_eq!(&rewritten[..3], &grouped[..3]);
+            assert_eq!(&rewritten[4..], &grouped[4..]);
+            assert_eq!(rewritten[5], "7");
+            close(grouped[3], rewritten[3].parse::<f64>().unwrap());
+        }
+    }
+
+    // A direct conversion on the original probabilities makes the
+    // previously ambiguous read pass, even using the same 0.8 cutoff.
+    rewrite(
+        "adjust-mods",
+        "reads.bam",
+        "raw-combined.bam",
+        &["--convert", "h", "m"],
+    );
+    let raw = success(run_entropy(
+        dir,
+        "raw-combined.bam",
+        &["--filter-threshold", "0.8"],
+        &[],
+    ));
+    let rows = raw.lines().skip(1).collect_vec();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.ends_with("\t+\t8")));
 }
 
 #[test]
