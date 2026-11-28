@@ -1338,6 +1338,18 @@ Options:
           Input mod-BAM, may be repeated multiple times to calculate entropy
           across all input mod-BAMs
 
+      --entropy-mode <ENTROPY_MODE>
+          Encode read patterns after confidence filtering. All modes share the
+          original modification calls, filtered positions and window coverage
+
+          Possible values:
+          - standard: Use the original Modkit modification calls
+          - 5mc:      Group called 5hmC with canonical C
+          - combined: Group called 5mC and 5hmC together
+          - all:      Write all three encodings to an output directory
+
+          [default: standard]
+
   -n, --num-positions <NUM_POSITIONS>
           Number of modified positions to consider at a time
           
@@ -1400,7 +1412,7 @@ Options:
 
 Output Options:
   -o, --out-bed <OUT_BED>
-          Output BED file, if using `--region` this must be a directory
+          Output BED file. Use a directory for --regions or --entropy-mode all
 
       --prefix <PREFIX>
           Only used with `--regions`, prefix files in output directory with this

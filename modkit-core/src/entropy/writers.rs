@@ -1,7 +1,7 @@
 use crate::entropy::{EntropyCalculation, WindowEntropy};
 use crate::errs::MkError;
 use crate::util::{Strand, TAB};
-use anyhow::{anyhow, bail};
+use anyhow::{anyhow, bail, Context};
 use indicatif::ProgressBar;
 use log::debug;
 use rustc_hash::FxHashMap;
@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{stdout, BufWriter, Write};
 use std::ops::AddAssign;
-use std::path::PathBuf;
+use std::path::Path;
 
 #[inline(always)]
 fn write_entropy_windows<T: Write>(
@@ -40,7 +40,7 @@ fn write_entropy_windows<T: Write>(
                         Strand::Positive.to_char(),
                         pos_entropy.num_reads
                     );
-                    writer.write(&row.as_bytes())?;
+                    writer.write_all(row.as_bytes())?;
                     write_counter.inc(1);
                 }
             }
@@ -110,7 +110,7 @@ fn write_entropy_windows<T: Write>(
                         Strand::Negative.to_char(),
                         neg_entropy.num_reads
                     );
-                    writer.write(&row.as_bytes())?;
+                    writer.write_all(row.as_bytes())?;
                     write_counter.inc(1);
                 }
             }
@@ -128,6 +128,8 @@ fn write_entropy_windows<T: Write>(
 }
 
 pub(super) trait EntropyWriter {
+    fn flush(&mut self) -> std::io::Result<()>;
+
     fn write(
         &mut self,
         entropy_calculation: EntropyCalculation,
@@ -147,15 +149,27 @@ pub(super) struct WindowsWriter<T: Write> {
     verbose: bool,
 }
 
+fn open_output(
+    path: &Path,
+    create_new: bool,
+) -> anyhow::Result<BufWriter<File>> {
+    let file =
+        if create_new { File::create_new(path) } else { File::create(path) };
+    Ok(BufWriter::new(file.with_context(|| {
+        format!("failed to open output {}", path.display())
+    })?))
+}
+
 impl WindowsWriter<File> {
     pub(super) fn new_file(
-        out_fp: &PathBuf,
+        out_fp: &Path,
         header: bool,
         verbose: bool,
+        create_new: bool,
     ) -> anyhow::Result<Self> {
-        let mut output = BufWriter::new(File::create(out_fp)?);
+        let mut output = open_output(out_fp, create_new)?;
         if header {
-            output.write(WINDOWS_HEADER.as_bytes())?;
+            output.write_all(WINDOWS_HEADER.as_bytes())?;
         }
         Ok(Self { output, verbose })
     }
@@ -168,7 +182,7 @@ impl WindowsWriter<std::io::Stdout> {
     ) -> anyhow::Result<Self> {
         let mut output = BufWriter::new(stdout());
         if header {
-            output.write(WINDOWS_HEADER.as_bytes())?;
+            output.write_all(WINDOWS_HEADER.as_bytes())?;
         }
         Ok(Self { output, verbose })
     }
@@ -182,35 +196,18 @@ pub(super) struct RegionsWriter {
 
 impl RegionsWriter {
     pub(super) fn new(
-        out_dir: &PathBuf,
-        prefix: Option<&String>,
+        windows_path: &Path,
+        regions_path: &Path,
         header: bool,
         verbose: bool,
+        create_new: bool,
     ) -> anyhow::Result<Self> {
-        if out_dir.is_file() {
-            bail!("regions output location must be a directory")
-        }
-        std::fs::create_dir_all(out_dir)?;
-        debug_assert!(out_dir.exists(), "out_dir should exist now");
-        let mut regions_bed_out = if let Some(p) = prefix {
-            let fp = out_dir.join(format!("{p}_regions.bed"));
-            BufWriter::new(File::create(fp)?)
-        } else {
-            let fp = out_dir.join("regions.bed");
-            BufWriter::new(File::create(fp)?)
-        };
-
-        let mut windows_bed_out = if let Some(p) = prefix {
-            let fp = out_dir.join(format!("{p}_windows.bedgraph"));
-            BufWriter::new(File::create(fp)?)
-        } else {
-            let fp = out_dir.join("windows.bedgraph");
-            BufWriter::new(File::create(fp)?)
-        };
+        let mut regions_bed_out = open_output(regions_path, create_new)?;
+        let mut windows_bed_out = open_output(windows_path, create_new)?;
 
         if header {
-            windows_bed_out.write(WINDOWS_HEADER.as_bytes())?;
-            regions_bed_out.write(
+            windows_bed_out.write_all(WINDOWS_HEADER.as_bytes())?;
+            regions_bed_out.write_all(
                 &format!(
                     "\
                 chrom{TAB}\
@@ -237,6 +234,10 @@ impl RegionsWriter {
 }
 
 impl<T: Write> EntropyWriter for WindowsWriter<T> {
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.output.flush()
+    }
+
     fn write(
         &mut self,
         entropy_calculation: EntropyCalculation,
@@ -266,6 +267,11 @@ impl<T: Write> EntropyWriter for WindowsWriter<T> {
 }
 
 impl EntropyWriter for RegionsWriter {
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.regions_bed_out.flush()?;
+        self.windows_bed_out.flush()
+    }
+
     fn write(
         &mut self,
         entropy_calculation: EntropyCalculation,
@@ -293,7 +299,7 @@ impl EntropyWriter for RegionsWriter {
                             Strand::Positive,
                             &region_name,
                         );
-                        self.regions_bed_out.write(row.as_bytes())?;
+                        self.regions_bed_out.write_all(row.as_bytes())?;
                         write_counter.inc(1);
                     }
                     Err(e) => {
@@ -313,7 +319,7 @@ impl EntropyWriter for RegionsWriter {
                             Strand::Negative,
                             &region_name,
                         );
-                        self.regions_bed_out.write(row.as_bytes())?;
+                        self.regions_bed_out.write_all(row.as_bytes())?;
                         write_counter.inc(1);
                     }
                     Some(Err(e)) => {

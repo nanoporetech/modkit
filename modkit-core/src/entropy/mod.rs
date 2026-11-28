@@ -19,7 +19,9 @@ use rustc_hash::FxHashMap;
 use crate::entropy::methylation_entropy::calc_me_entropy;
 use crate::errs::{MkError, MkResult};
 use crate::mod_bam::{BaseModCall, ModBaseInfo};
-use crate::mod_base_code::{DnaBase, ModCodeRepr};
+use crate::mod_base_code::{
+    DnaBase, ModCodeRepr, HYDROXY_METHYL_CYTOSINE, METHYL_CYTOSINE,
+};
 use crate::motifs::motif_bed::RegexMotif;
 use crate::read_ids_to_base_mod_probs::{PositionModCalls, ReadBaseModProfile};
 use crate::reads_sampler::sampling_schedule::ReferenceSequencesLookup;
@@ -32,6 +34,42 @@ pub mod subcommand;
 mod writers;
 
 type BaseAndPosition = (DnaBase, u64);
+
+#[derive(Clone, Copy)]
+pub(super) enum CallEncoding {
+    Standard,
+    FiveMc,
+    Combined,
+}
+
+impl CallEncoding {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::FiveMc => "5mc",
+            Self::Combined => "combined",
+        }
+    }
+
+    /// Return the modified state used in a read pattern, or None for canonical.
+    /// SAM permits the numeric ChEBI equivalents of the m and h codes.
+    fn modified_state(self, code: ModCodeRepr) -> Option<ModCodeRepr> {
+        match (self, code) {
+            (Self::Standard, _) => Some(code),
+            (
+                Self::FiveMc,
+                HYDROXY_METHYL_CYTOSINE | ModCodeRepr::ChEbi(76792),
+            ) => None,
+            (
+                _,
+                METHYL_CYTOSINE
+                | HYDROXY_METHYL_CYTOSINE
+                | ModCodeRepr::ChEbi(27551 | 76792),
+            ) => Some(METHYL_CYTOSINE),
+            _ => Some(code),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(super) enum GenomeWindow {
@@ -328,9 +366,10 @@ impl GenomeWindow {
         self.add_pattern(&strand, pattern);
     }
 
-    fn get_mod_code_lookup(&self) -> FxHashMap<ModCodeRepr, char> {
-        // looks complicated, but it just iterates over either the positive and
-        // negative read patterns or the positive-combined read patterns
+    fn get_mod_code_lookup(
+        &self,
+        encoding: CallEncoding,
+    ) -> FxHashMap<ModCodeRepr, char> {
         let read_patterns: Box<dyn Iterator<Item = &Vec<BaseModCall>>> =
             match self {
                 Self::Stranded {
@@ -343,24 +382,28 @@ impl GenomeWindow {
                 }
             };
 
-        // todo this could be done more simply with a set, but the idea is to
-        // make  a single char code (e.g. '1', '2', '3', etc. for each
-        // modification code
-        read_patterns
+        // Map each observed code once per window. Codes in the same encoded
+        // state share a symbol; '0' is the existing canonical symbol.
+        let codes = read_patterns
             .flat_map(|pattern| {
                 pattern.iter().filter_map(|call| match call {
                     BaseModCall::Modified(_, code) => Some(*code),
                     _ => None,
                 })
             })
-            .collect::<BTreeSet<ModCodeRepr>>()
+            .collect::<BTreeSet<ModCodeRepr>>();
+        let mut state_labels = FxHashMap::default();
+        codes
             .into_iter()
-            .enumerate()
-            .map(|(id, code)| {
-                // save 0 for canonical
-                let id = id.saturating_add(1);
-                let encoded = format!("{id}").parse::<char>().unwrap();
-                (code, encoded)
+            .map(|code| {
+                let label =
+                    encoding.modified_state(code).map_or('0', |state| {
+                        let next_id = state_labels.len() + 1;
+                        *state_labels.entry(state).or_insert_with(|| {
+                            format!("{next_id}").parse::<char>().unwrap()
+                        })
+                    });
+                (code, label)
             })
             .collect::<FxHashMap<ModCodeRepr, char>>()
     }
@@ -435,11 +478,12 @@ impl GenomeWindow {
         &self,
         chrom_id: u32,
         min_valid_coverage: u32,
+        encoding: CallEncoding,
     ) -> WindowEntropy {
         let window_size = self.size();
         let constant = 1f32 / window_size as f32; // todo make this configurable
 
-        let mod_code_lookup = self.get_mod_code_lookup();
+        let mod_code_lookup = self.get_mod_code_lookup(encoding);
         let positive_encoded_patterns = match &self {
             Self::CombineStrands {
                 read_patterns,
@@ -600,10 +644,10 @@ impl GenomeWindows {
         FetchDefinition::Region(chrom_id as i32, start, end)
     }
 
-    fn into_entropy_calculation(
-        self,
-        chrom_id: u32,
+    fn entropy_calculation(
+        &self,
         min_coverage: u32,
+        encoding: CallEncoding,
     ) -> EntropyCalculation {
         // to appease the bC we have to get the interval
         // here, but it's only used if we're summarizing a region
@@ -611,10 +655,10 @@ impl GenomeWindows {
         let window_entropies = self
             .entropy_windows
             .par_iter()
-            .map(|ew| ew.into_entropy(chrom_id, min_coverage))
+            .map(|ew| ew.into_entropy(self.chrom_id, min_coverage, encoding))
             .collect::<Vec<_>>();
         let chrom_id = self.chrom_id;
-        if let Some(region_name) = self.region_name {
+        if let Some(region_name) = &self.region_name {
             let mut pos_entropies = Vec::with_capacity(window_entropies.len());
             let mut pos_num_reads = Vec::with_capacity(window_entropies.len());
             let mut pos_num_fails = 0usize;
@@ -682,7 +726,7 @@ impl GenomeWindows {
                 interval,
                 pos_entropy_stats,
                 neg_entropy_stats,
-                region_name,
+                region_name.clone(),
                 window_entropies,
             );
             EntropyCalculation::Region(region_entropy)
@@ -1583,10 +1627,9 @@ pub(super) fn process_entropy_window(
     io_threads: usize,
     caller: Arc<MultipleThresholdModCaller>,
     bam_fps: &[PathBuf],
-) -> anyhow::Result<EntropyCalculation> {
-    let bam_fp = &bam_fps[0];
-    let reader = bam::IndexedReader::from_path(bam_fp)?;
-    let chrom_id = entropy_windows.chrom_id;
+    encodings: &[CallEncoding],
+) -> anyhow::Result<Vec<EntropyCalculation>> {
+    let reader = bam::IndexedReader::from_path(&bam_fps[0])?;
     drop(reader);
 
     let results = bam_fps
@@ -1624,7 +1667,14 @@ pub(super) fn process_entropy_window(
         }
     }
 
-    Ok(entropy_windows.into_entropy_calculation(chrom_id, min_coverage))
+    // Each encoding reads the same retained read patterns and coverage
+    // counters.
+    Ok(encodings
+        .iter()
+        .map(|&encoding| {
+            entropy_windows.entropy_calculation(min_coverage, encoding)
+        })
+        .collect())
 }
 
 #[derive(new, Debug)]
@@ -1671,7 +1721,44 @@ impl BedRegion {
 
 #[cfg(test)]
 mod entropy_mod_tests {
-    use crate::entropy::BedRegion;
+    use crate::entropy::{BedRegion, CallEncoding};
+    use crate::mod_base_code::{
+        ModCodeRepr, HYDROXY_METHYL_CYTOSINE, METHYL_CYTOSINE,
+    };
+
+    #[test]
+    fn encode_called_modifications() {
+        for h in [HYDROXY_METHYL_CYTOSINE, ModCodeRepr::ChEbi(76792)] {
+            assert_eq!(CallEncoding::Standard.modified_state(h), Some(h));
+            assert_eq!(CallEncoding::FiveMc.modified_state(h), None);
+            assert_eq!(
+                CallEncoding::Combined.modified_state(h),
+                Some(METHYL_CYTOSINE)
+            );
+        }
+        for m in [METHYL_CYTOSINE, ModCodeRepr::ChEbi(27551)] {
+            assert_eq!(CallEncoding::Standard.modified_state(m), Some(m));
+            assert_eq!(
+                CallEncoding::FiveMc.modified_state(m),
+                Some(METHYL_CYTOSINE)
+            );
+            assert_eq!(
+                CallEncoding::Combined.modified_state(m),
+                Some(METHYL_CYTOSINE)
+            );
+        }
+        for code in
+            ['C'.into(), 'f'.into(), 'a'.into(), ModCodeRepr::ChEbi(19228)]
+        {
+            for encoding in [
+                CallEncoding::Standard,
+                CallEncoding::FiveMc,
+                CallEncoding::Combined,
+            ] {
+                assert_eq!(encoding.modified_state(code), Some(code));
+            }
+        }
+    }
 
     #[test]
     fn test_bed_region_parsing() {

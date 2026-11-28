@@ -26,7 +26,33 @@ modkit entropy --in-bam ${mod_bam} \
  --log-filepath modkit_entropy.log
 ```
 
-When the output file, `-o`, is omitted the output will be to stdout. 
+For a single encoding, omitting `-o` writes windows to stdout.
+
+### Grouping called 5mC and 5hmC
+
+`--entropy-mode` controls how Modkit represents calls in each read's methylation pattern.
+Modkit calls each position using the original modBAM probabilities and the usual confidence thresholds.
+It then applies the selected encoding to the retained reads and computes pattern entropy in bits per motif position.
+
+| Mode | States for a C/5mC/5hmC input |
+|------|-------------------------------|
+| `standard` (default) | Canonical C, 5mC, and 5hmC each have a distinct label. |
+| `5mc` | 5mC has its own label. Canonical C and 5hmC share a label. |
+| `combined` | Canonical C has its own label. 5mC and 5hmC share a label. |
+| `all` | Calculate all three encodings from the same read patterns. |
+
+For example, a 5mC probability of 0.55 and a 5hmC probability of 0.40 both fall below a fixed cutoff of 0.80. That position contributes a wildcard (`*`) in every encoding. Each encoding uses the usual fractional allocation of wildcards across compatible patterns. The two cytosine encodings recognize SAM codes `m` and `h` and their numeric ChEBI equivalents, 27551 and 76792. Additional modification codes keep their own labels and can introduce additional states.
+
+```bash
+modkit entropy --in-bam reads.bam --ref reference.fa --cpg \
+  --entropy-mode all -o entropy_results/
+```
+
+The directory contains `standard_windows.bedgraph`, `5mc_windows.bedgraph`, and `combined_windows.bedgraph`.
+Passing `--regions regions.bed` also writes `standard_regions.bed`, `5mc_regions.bed`, and `combined_regions.bed`. With `--regions --prefix sample`, each filename begins with `sample_`.
+Use `--force` to replace existing outputs in `all` mode.
+
+Coverage and retained-read counts are shared across encodings. With `--drop-zeros`, each window file omits its own zero-entropy rows. Regional summaries still include those windows.
 
 ### Output schema
 
@@ -36,7 +62,8 @@ When the output file, `-o`, is omitted the output will be to stdout.
 | 2      | start     | start of interval    | int    |
 | 3      | end       | end of interval      | int    |
 | 4      | entropy   | methylation entropy  | float  |
-| 5      | num_reads | number of reads used | int    |
+| 5      | strand    | output strand        | string |
+| 6      | num_reads | number of reads used | int    |
 
 
 ## Calculating entropy in BED-specified regions
