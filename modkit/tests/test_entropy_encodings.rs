@@ -7,7 +7,7 @@ use rust_htslib::bam::{self, header::HeaderRecord};
 use tempfile::{tempdir, TempDir};
 
 fn fixture() -> TempDir {
-    fixture_with_ambiguous_ml([140, 102])
+    fixture_with_ambiguous_ml([100, 0])
 }
 
 fn fixture_with_ambiguous_ml(ambiguous: [u8; 2]) -> TempDir {
@@ -16,7 +16,6 @@ fn fixture_with_ambiguous_ml(ambiguous: [u8; 2]) -> TempDir {
     fs::write(dir.path().join("ref.fa"), format!(">test\n{sequence}\n"))
         .unwrap();
     fs::write(dir.path().join("regions.bed"), "test\t0\t20\tsites\n").unwrap();
-    let bam_path = dir.path().join("reads.bam");
     let mut header = bam::Header::new();
     header.push_record(
         HeaderRecord::new(b"SQ")
@@ -24,34 +23,41 @@ fn fixture_with_ambiguous_ml(ambiguous: [u8; 2]) -> TempDir {
             .push_tag(b"LN", sequence.len()),
     );
     let view = bam::HeaderView::from_header(&header);
-    let mut writer =
-        bam::Writer::from_path(&bam_path, &header, bam::Format::Bam).unwrap();
     // Five CpGs produce two overlapping four-CpG windows. A star uses the
     // supplied m/h probability bytes.
     let patterns = [
         "CCCCm", "mCCCm", "mCCCm", "hCCCh", "hCCCh", "hCCCh", "*CCCm", "*****",
     ];
-    for (i, pattern) in patterns.iter().enumerate() {
-        let bytes = pattern
-            .bytes()
-            .flat_map(|state| match state {
-                b'C' => [0, 0],
-                b'm' => [250, 0],
-                b'h' => [0, 250],
-                b'*' => ambiguous,
-                _ => unreachable!(),
-            })
-            .join(",");
-        let sam = format!(
-            "r{i}\t0\ttest\t1\t60\t20M\t*\t0\t0\t{sequence}\t*\tMM:Z:C+mh?,0,\
-             0,0,0,0;\tML:B:C,{bytes}"
-        );
-        writer
-            .write(&bam::Record::from_sam(&view, sam.as_bytes()).unwrap())
-            .unwrap();
+    // In the m-only control each CpG retains its original m byte.
+    for (name, codes) in [("reads.bam", "mh"), ("m-only.bam", "m")] {
+        let bam_path = dir.path().join(name);
+        let mut writer =
+            bam::Writer::from_path(&bam_path, &header, bam::Format::Bam)
+                .unwrap();
+        for (i, pattern) in patterns.iter().enumerate() {
+            let mut bytes = Vec::new();
+            for state in pattern.bytes() {
+                let pair = match state {
+                    b'C' => [0, 0],
+                    b'm' => [250, 0],
+                    b'h' => [0, 250],
+                    b'*' => ambiguous,
+                    _ => unreachable!(),
+                };
+                bytes.extend_from_slice(&pair[..codes.len()]);
+            }
+            let bytes = bytes.iter().join(",");
+            let sam = format!(
+                "r{i}\t0\ttest\t1\t60\t20M\t*\t0\t0\t{sequence}\t*\tMM:Z:\
+                 C+{codes}?,0,0,0,0,0;\tML:B:C,{bytes}"
+            );
+            writer
+                .write(&bam::Record::from_sam(&view, sam.as_bytes()).unwrap())
+                .unwrap();
+        }
+        drop(writer);
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
     }
-    drop(writer);
-    bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
     dir
 }
 
@@ -94,31 +100,32 @@ fn success(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn rewrite_bam(
-    dir: &Path,
-    command: &str,
-    input: &str,
-    output: &str,
-    args: &[&str],
-) {
+fn convert_h_to_m(dir: &Path) {
     success(
         Command::new(env!("CARGO_BIN_EXE_modkit"))
             .current_dir(dir)
             .args([
-                command,
-                input,
-                output,
+                "adjust-mods",
+                "reads.bam",
+                "converted.bam",
+                "--convert",
+                "h",
+                "m",
                 "--ff",
                 "--threads",
                 "1",
                 "--suppress-progress",
             ])
-            .args(args)
             .output()
             .unwrap(),
     );
-    bam::index::build(dir.join(output), None, bam::index::Type::Bai, 1)
-        .unwrap();
+    bam::index::build(
+        dir.join("converted.bam"),
+        None,
+        bam::index::Type::Bai,
+        1,
+    )
+    .unwrap();
 }
 
 fn expected_entropy(weights: &[f64]) -> f64 {
@@ -140,8 +147,21 @@ fn close(observed: &str, expected: f64) {
     );
 }
 
+fn assert_same_windows(observed: &str, expected: &str) {
+    let mut observed = observed.lines();
+    let mut expected = expected.lines();
+    assert_eq!(observed.next(), expected.next());
+    for (got, want) in observed.zip_eq(expected) {
+        let got = got.split('\t').collect_vec();
+        let want = want.split('\t').collect_vec();
+        assert_eq!(&got[..3], &want[..3]);
+        assert_eq!(&got[4..], &want[4..]);
+        close(got[3], want[3].parse().unwrap());
+    }
+}
+
 #[test]
-fn same_calls_and_wildcards_for_every_encoding() {
+fn unresolved_positions_are_wildcards_in_each_mode() {
     let fixture = fixture();
     let dir = fixture.path();
     success(entropy(dir, &["--entropy-mode", "all", "-o", "all"]));
@@ -209,50 +229,60 @@ fn percentile_filtering_is_shared_across_encodings_and_inputs() {
         &["--filter-percentile", "0.2"],
         &["--in-bam", "reads.bam", "--entropy-mode", "all", "-o", "pooled"],
     );
-    let thresholds = |output: &Output| {
-        String::from_utf8_lossy(&output.stderr)
+    let threshold = |output: &Output| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let values = stderr
             .lines()
             .filter_map(|line| line.split_once("calculated thresholds:"))
-            .map(|(_, value)| value.to_owned())
-            .collect_vec()
+            .collect_vec();
+        assert_eq!(values.len(), 1, "{stderr}");
+        values[0].1.trim().strip_prefix("C: ").unwrap().to_owned()
     };
-    let original_thresholds = thresholds(&output);
-    assert_eq!(original_thresholds.len(), 1);
+    let cutoff = threshold(&output);
     success(output);
-    for (mode, first) in [
-        ("standard", expected_entropy(&[4.0, 7.0, 10.0])),
-        ("5mc", expected_entropy(&[4.5, 2.5])),
-        ("combined", expected_entropy(&[1.5, 5.5])),
-    ] {
-        let data = fs::read_to_string(
-            dir.join(format!("pooled/{mode}_windows.bedgraph")),
-        )
-        .unwrap();
-        let rows = data.lines().skip(1).collect_vec();
-        assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|row| row.ends_with("\t+\t14")));
-        close(rows[0].split('\t').nth(3).unwrap(), first);
-    }
-    let probability_first = run_entropy(
+    let original = run_entropy(
         dir,
         "reads.bam",
         &["--filter-percentile", "0.2"],
-        &[
-            "--in-bam",
-            "reads.bam",
-            "--entropy-mode",
-            "all",
-            "--pool-before-calling",
-            "-o",
-            "probabilities",
-        ],
+        &["--in-bam", "reads.bam"],
     );
-    assert_eq!(thresholds(&probability_first), original_thresholds);
-    success(probability_first);
+    assert_eq!(threshold(&original), cutoff);
+    let original_track = success(original);
+    for mode in ["standard", "5mc", "combined"] {
+        let track = fs::read_to_string(
+            dir.join(format!("pooled/{mode}_windows.bedgraph")),
+        )
+        .unwrap();
+        let fixed = success(run_entropy(
+            dir,
+            "reads.bam",
+            &["--filter-threshold", &cutoff],
+            &["--in-bam", "reads.bam", "--entropy-mode", mode],
+        ));
+        assert_eq!(track.lines().count(), 3);
+        assert_same_windows(&track, &fixed);
+        if mode == "standard" {
+            assert_same_windows(&track, &original_track);
+        }
+        let one_input = success(run_entropy(
+            dir,
+            "reads.bam",
+            &["--filter-threshold", &cutoff],
+            &["--entropy-mode", mode],
+        ));
+        for (two, one) in
+            track.lines().skip(1).zip_eq(one_input.lines().skip(1))
+        {
+            let count = |row: &str| {
+                row.rsplit('\t').next().unwrap().parse::<u32>().unwrap()
+            };
+            assert_eq!(count(two), 2 * count(one));
+        }
+    }
 }
 
 #[test]
-fn pool_before_calling_uses_exact_probabilities_and_per_mode_coverage() {
+fn pooled_calls_determine_read_counts_and_coverage_per_mode() {
     // ML bytes 34 and 161 decode to a sum of exactly 0.765625.
     let fixture = fixture_with_ambiguous_ml([34, 161]);
     let dir = fixture.path();
@@ -260,7 +290,7 @@ fn pool_before_calling_uses_exact_probabilities_and_per_mode_coverage() {
         success(run_entropy(
             dir,
             "reads.bam",
-            &["--filter-threshold", threshold, "--pool-before-calling"],
+            &["--filter-threshold", threshold],
             args,
         ))
     };
@@ -328,164 +358,68 @@ fn pool_before_calling_uses_exact_probabilities_and_per_mode_coverage() {
 }
 
 #[test]
-fn exact_pooling_preserves_the_ml_cutoff_boundary() {
-    let fixture = fixture_with_ambiguous_ml([34, 161]);
-    let dir = fixture.path();
-    rewrite_bam(
-        dir,
-        "adjust-mods",
-        "reads.bam",
-        "rounded.bam",
-        &["--convert", "h", "m"],
-    );
-    let pooled = ["--pool-before-calling", "--entropy-mode", "combined"];
-    // The original sum is 0.765625. The converted BAM decodes to 0.767578125.
-    for (bam, options, cutoff, reads) in [
-        ("reads.bam", &pooled[..], "0.765625", "8"),
-        ("reads.bam", &pooled[..], "0.766", "7"),
-        ("rounded.bam", &[][..], "0.766", "8"),
-    ] {
-        let output = success(run_entropy(
-            dir,
-            bam,
-            &["--filter-threshold", cutoff],
-            options,
-        ));
-        let counts = output
-            .lines()
-            .skip(1)
-            .map(|r| r.rsplit('\t').next().unwrap())
-            .collect_vec();
-        assert_eq!(counts, [reads, reads]);
-    }
-}
-
-#[test]
-fn bam_pooling_matches_entropy_on_a_converted_bam() {
-    for (ml, cutoff, rounded_reads) in [
-        // Rounding makes combined modified C pass this cutoff.
+fn combined_matches_conversion_at_ml_cutoff_boundaries() {
+    for (ml, cutoff, reads) in [
+        // ML 34 and 161 sum to 0.765625 and round to 0.767578125.
         ([34, 161], "0.766", "8"),
-        // Canonical C falls from 0.671875 to 0.669921875 and is filtered.
+        ([34, 161], "0.767578125", "8"),
+        ([34, 161], "0.768", "7"),
+        // Canonical C falls from 0.671875 to 0.669921875 after the ML step.
         ([58, 25], "0.671875", "7"),
     ] {
         let fixture = fixture_with_ambiguous_ml(ml);
         let dir = fixture.path();
         let threshold = ["--filter-threshold", cutoff];
-        rewrite_bam(
-            dir,
-            "adjust-mods",
-            "reads.bam",
-            "converted.bam",
-            &["--convert", "h", "m"],
-        );
-        let stock = success(run_entropy(dir, "converted.bam", &threshold, &[]));
+        convert_h_to_m(dir);
+        let control =
+            success(run_entropy(dir, "converted.bam", &threshold, &[]));
         let single = success(run_entropy(
             dir,
             "reads.bam",
             &threshold,
-            &["--entropy-mode", "combined", "--pool-before-calling=bam"],
+            &["--entropy-mode", "combined"],
         ));
         success(run_entropy(
             dir,
             "reads.bam",
             &threshold,
-            &[
-                "--entropy-mode",
-                "all",
-                "--pool-before-calling=bam",
-                "-o",
-                "all",
-            ],
+            &["--entropy-mode", "all", "-o", "all"],
         ));
         let all = fs::read_to_string(dir.join("all/combined_windows.bedgraph"))
             .unwrap();
-        for output in [&single, &all] {
-            assert_eq!(output.lines().count(), 3);
-            for (expected, got) in
-                stock.lines().skip(1).zip_eq(output.lines().skip(1))
-            {
-                let expected = expected.split('\t').collect_vec();
-                let got = got.split('\t').collect_vec();
-                assert_eq!(&got[..3], &expected[..3]);
-                assert_eq!(&got[4..], &expected[4..]);
-                assert_eq!(got[5], rounded_reads);
-                close(got[3], expected[3].parse().unwrap());
-            }
-        }
+        assert_eq!(control.lines().count(), 3);
+        assert!(control
+            .lines()
+            .skip(1)
+            .all(|row| row.rsplit('\t').next() == Some(reads)));
+        assert_same_windows(&single, &control);
+        assert_same_windows(&all, &control);
     }
 }
 
 #[test]
-fn compare_with_entropy_on_rewritten_bams() {
-    let fixture = fixture();
+fn five_mc_matches_native_entropy_with_only_the_original_m_bytes() {
+    let fixture = fixture_with_ambiguous_ml([34, 161]);
     let dir = fixture.path();
-    rewrite_bam(
+    let threshold = ["--filter-threshold", "0.671875"];
+    let control = success(run_entropy(dir, "m-only.bam", &threshold, &[]));
+    let single = success(run_entropy(
         dir,
-        "call-mods",
         "reads.bam",
-        "called.bam",
-        &["--filter-threshold", "0.8"],
-    );
-    rewrite_bam(
-        dir,
-        "adjust-mods",
-        "called.bam",
-        "combined.bam",
-        &["--convert", "h", "m"],
-    );
-    rewrite_bam(
-        dir,
-        "adjust-mods",
-        "called.bam",
-        "5mc.bam",
-        &["--ignore", "h"],
-    );
-    success(entropy(dir, &["--entropy-mode", "all", "-o", "all"]));
-    let zero = ["--filter-threshold", "0"];
-    // After hard calling, --ignore h maps original C, h and m calls to
-    // m probability bytes 0, 128 and 255. Only 255 should count as m.
-    let hard_m_only = ["--filter-threshold", "0", "--mod-threshold", "m:0.75"];
-    for (mode, bam, decoding) in [
-        ("standard", "called.bam", &zero[..]),
-        ("5mc", "5mc.bam", &hard_m_only[..]),
-        ("combined", "combined.bam", &zero[..]),
-    ] {
-        let default_entropy = success(run_entropy(dir, bam, decoding, &[]));
-        let grouped = fs::read_to_string(
-            dir.join(format!("all/{mode}_windows.bedgraph")),
-        )
-        .unwrap();
-        assert_eq!(default_entropy.lines().count(), 3);
-        for (rewritten_row, grouped_row) in
-            default_entropy.lines().skip(1).zip_eq(grouped.lines().skip(1))
-        {
-            let rewritten = rewritten_row.split('\t').collect_vec();
-            let grouped = grouped_row.split('\t').collect_vec();
-            assert_eq!(&rewritten[..3], &grouped[..3]);
-            assert_eq!(&rewritten[4..], &grouped[4..]);
-            assert_eq!(rewritten[5], "7");
-            close(grouped[3], rewritten[3].parse::<f64>().unwrap());
-        }
-    }
-
-    // A direct conversion on the original probabilities makes the
-    // previously ambiguous read pass, even using the same 0.8 cutoff.
-    rewrite_bam(
-        dir,
-        "adjust-mods",
-        "reads.bam",
-        "raw-combined.bam",
-        &["--convert", "h", "m"],
-    );
-    let raw = success(run_entropy(
-        dir,
-        "raw-combined.bam",
-        &["--filter-threshold", "0.8"],
-        &[],
+        &threshold,
+        &["--entropy-mode", "5mc"],
     ));
-    let rows = raw.lines().skip(1).collect_vec();
-    assert_eq!(rows.len(), 2);
-    assert!(rows.iter().all(|row| row.ends_with("\t+\t8")));
+    success(run_entropy(
+        dir,
+        "reads.bam",
+        &threshold,
+        &["--entropy-mode", "all", "-o", "all"],
+    ));
+    let all = fs::read_to_string(dir.join("all/5mc_windows.bedgraph")).unwrap();
+    assert_eq!(control.lines().count(), 3);
+    assert!(control.lines().skip(1).all(|row| row.ends_with("\t+\t8")));
+    assert_same_windows(&single, &control);
+    assert_same_windows(&all, &control);
 }
 
 #[test]
