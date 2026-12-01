@@ -26,7 +26,31 @@ modkit entropy --in-bam ${mod_bam} \
  --log-filepath modkit_entropy.log
 ```
 
-When the output file, `-o`, is omitted the output will be to stdout. 
+For a single encoding, omitting `-o` writes windows to stdout.
+
+### Grouping 5mC and 5hmC
+
+Use `--entropy-mode` to select the cytosine states in each read's methylation pattern. With a joint C/5mC/5hmC input, the modes ask different questions.
+
+| Mode | States used for confidence calling |
+|------|-----------------------------------|
+| `standard` (default) | Canonical C, 5mC and 5hmC each compete separately, using Modkit's native calls. |
+| `5mc` | 5mC competes with canonical C plus 5hmC. |
+| `combined` | Pooled 5mC plus 5hmC competes with canonical C. |
+| `all` | Compute all three tracks from the same input. |
+
+```bash
+modkit entropy --in-bam reads.bam --ref reference.fa --cpg \
+  --entropy-mode all -o entropy_results/
+```
+
+The directory contains `standard_windows.bedgraph`, `5mc_windows.bedgraph` and `combined_windows.bedgraph`. Adding `--regions regions.bed` also writes a `*_regions.bed` summary for each mode. With `--regions --prefix sample`, each filename begins with `sample_`. Use `--force` to replace existing files in `all` mode.
+
+Grouped modes pool probabilities **before confidence calling**. For `5mc`, Modkit keeps the original 5mC probability and assigns 5hmC to the canonical residual. For `combined`, it sums the 5mC and 5hmC probabilities and rounds the sum to the probability that a BAM ML byte represents. On a joint `m`/`h` BAM this reproduces the probability obtained by running `modkit adjust-mods --convert h m` and reading the result. Additional modification codes keep their own states. The grouped modes also recognize SAM's numeric ChEBI codes 27551 (5mC) and 76792 (5hmC).
+
+For example, ML bytes 34 (5mC) and 161 (5hmC) give a combined probability of 0.765625. A converted BAM stores byte 196, which Modkit reads as 0.767578125. At a cutoff of 0.766, both the converted BAM and in-memory `combined` mode call modified C. The same position stays below the cutoff in `standard` and passes as canonical C in `5mc`.
+
+Modkit estimates confidence thresholds once from the original inputs, or uses the numerical cutoffs supplied with `--filter-threshold` and `--mod-threshold`. To compare with entropy on a converted BAM, use the same numerical cutoffs in both commands. Estimating the percentile separately after conversion can give a different cutoff. Each track uses the same reference-defined candidate windows and applies the read and minimum coverage filters to its own calls. This can change both `num_reads` and which windows appear. With `--drop-zeros`, each track omits its own zero-entropy rows and its regional summary still includes those passing windows.
 
 ### Output schema
 
@@ -36,7 +60,8 @@ When the output file, `-o`, is omitted the output will be to stdout.
 | 2      | start     | start of interval    | int    |
 | 3      | end       | end of interval      | int    |
 | 4      | entropy   | methylation entropy  | float  |
-| 5      | num_reads | number of reads used | int    |
+| 5      | strand    | output strand        | string |
+| 6      | num_reads | number of reads used | int    |
 
 
 ## Calculating entropy in BED-specified regions

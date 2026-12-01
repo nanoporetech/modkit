@@ -818,12 +818,16 @@ pub fn prob_to_qual(prob: f32) -> u8 {
     }
 }
 
+#[inline]
+pub(crate) fn qual_to_prob(qual: f32) -> f32 {
+    (qual + 0.5f32) / 256f32
+}
+
 fn quals_to_probs(quals: &mut [f32]) {
     let arch = pulp::Arch::new();
     arch.dispatch(|| {
         for q in quals {
-            let qual = *q;
-            *q = (qual + 0.5f32) / 256f32;
+            *q = qual_to_prob(*q);
         }
     });
 }

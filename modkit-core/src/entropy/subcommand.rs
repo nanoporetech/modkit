@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{bail, Context};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use indicatif::MultiProgress;
+use itertools::Itertools;
 use log::{debug, error, info};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -13,7 +14,7 @@ use modkit_logging::init_logging;
 
 use crate::command_utils::parse_per_mod_thresholds;
 use crate::entropy::writers::{EntropyWriter, RegionsWriter, WindowsWriter};
-use crate::entropy::{process_entropy_window, SlidingWindows};
+use crate::entropy::{process_entropy_window, CallEncoding, SlidingWindows};
 use crate::mod_base_code::DnaBase;
 use crate::monoid::Moniod;
 use crate::motifs::motif_bed::RegexMotif;
@@ -29,6 +30,31 @@ use crate::util::{
     format_errors_table, get_master_progress_bar, get_ticker, MutOpMax,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum EntropyMode {
+    /// Use the original Modkit modification calls.
+    Standard,
+    /// Group 5hmC with canonical C.
+    #[value(name = "5mc")]
+    FiveMc,
+    /// Group 5mC and 5hmC together.
+    Combined,
+    /// Write all three encodings to an output directory.
+    All,
+}
+
+impl EntropyMode {
+    fn encodings(self) -> &'static [CallEncoding] {
+        use CallEncoding::{Combined, FiveMc, Standard};
+        match self {
+            Self::Standard => &[Standard],
+            Self::FiveMc => &[FiveMc],
+            Self::Combined => &[Combined],
+            Self::All => &[Standard, FiveMc, Combined],
+        }
+    }
+}
+
 #[derive(Args)]
 #[command(arg_required_else_help = true)]
 pub struct MethylationEntropy {
@@ -36,10 +62,14 @@ pub struct MethylationEntropy {
     /// across all input mod-BAMs.
     #[arg(short = 's', long = "in-bam", required = true)]
     in_bams: Vec<PathBuf>,
-    /// Output BED file, if using `--region` this must be a directory.
+    /// Output BED file. Use a directory for --regions or --entropy-mode all.
     #[clap(help_heading = "Output Options")]
-    #[arg(short = 'o', long)]
+    #[arg(short = 'o', long, required_if_eq("entropy_mode", "all"))]
     out_bed: Option<PathBuf>,
+    /// Select the cytosine states for read-pattern entropy. Grouped modes pool
+    /// probabilities at BAM ML precision before confidence calling.
+    #[arg(long, value_enum, default_value = "standard")]
+    entropy_mode: EntropyMode,
     /// Only used with `--regions`, prefix files in output directory with this
     /// string.
     #[clap(help_heading = "Output Options")]
@@ -203,32 +233,13 @@ impl MethylationEntropy {
                 })?;
         }
 
-        let mut writer: Box<dyn EntropyWriter> =
-            match (self.out_bed.as_ref(), self.regions_fp.is_some()) {
-                (Some(out_fp), false) => Box::new(
-                    WindowsWriter::new_file(out_fp, self.header, self.verbose)
-                        .context("failed to make writer to file")?,
-                ),
-                (Some(out_dir), true) => Box::new(
-                    RegionsWriter::new(
-                        out_dir,
-                        self.prefix.as_ref(),
-                        self.header,
-                        self.verbose,
-                    )
-                    .context(
-                        "failed to make regions writer, output must be a \
-                         directory",
-                    )?,
-                ),
-                (None, false) => Box::new(
-                    WindowsWriter::new_stdout(self.header, self.verbose)
-                        .context("failed to make writer to stdout")?,
-                ),
-                (None, true) => {
-                    bail!("must provide output directory with regions")
-                }
-            };
+        let encodings = self.entropy_mode.encodings();
+        if self.entropy_mode != EntropyMode::Standard {
+            info!(
+                "pooling cytosine probabilities at BAM ML precision before \
+                 calling"
+            );
+        }
 
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(self.threads)
@@ -296,6 +307,7 @@ impl MethylationEntropy {
                 ),
             };
 
+        let mut writers = self.make_writers(encodings)?;
         let batch_size = (self.threads as f32 * 1.5f32).floor() as usize;
         let window_size = self.window_size;
 
@@ -387,6 +399,7 @@ impl MethylationEntropy {
                                     io_threads,
                                     threshold_caller.clone(),
                                     &bam_fps,
+                                    encodings,
                                 )
                             })
                             .collect::<Vec<_>>();
@@ -419,15 +432,19 @@ impl MethylationEntropy {
         let mut failure_reasons = FxHashMap::default();
         for batch_result in rcv.iter() {
             match batch_result {
-                Ok(entropy_calculation) => {
-                    writer.write(
-                        entropy_calculation,
-                        &chrom_id_to_name,
-                        self.drop_zeros,
-                        &rows_written,
-                        &windows_failed,
-                        &mut failure_reasons,
-                    )?;
+                Ok(calculations) => {
+                    for (writer, calculation) in
+                        writers.iter_mut().zip_eq(calculations)
+                    {
+                        writer.write(
+                            calculation,
+                            &chrom_id_to_name,
+                            self.drop_zeros,
+                            &rows_written,
+                            &windows_failed,
+                            &mut failure_reasons,
+                        )?;
+                    }
                 }
                 Err(e) => {
                     debug!("batch failed, {e}");
@@ -436,12 +453,24 @@ impl MethylationEntropy {
             }
         }
 
+        for writer in &mut writers {
+            writer.flush()?;
+        }
         multi_pb.clear()?;
-        info!(
-            "finished, {} {what} processed successfully, {} windows failed",
-            rows_written.position(),
-            windows_failed.position()
-        );
+        if self.entropy_mode == EntropyMode::All {
+            info!(
+                "finished, {} rows written and {} failed output records \
+                 across the three encodings",
+                rows_written.position(),
+                windows_failed.position()
+            );
+        } else {
+            info!(
+                "finished, {} {what} processed successfully, {} windows failed",
+                rows_written.position(),
+                windows_failed.position()
+            );
+        }
 
         if !failure_reasons.is_empty() {
             let error_table = format_errors_table(&failure_reasons);
@@ -449,6 +478,92 @@ impl MethylationEntropy {
         }
 
         Ok(())
+    }
+
+    fn make_writers(
+        &self,
+        encodings: &[CallEncoding],
+    ) -> anyhow::Result<Vec<Box<dyn EntropyWriter>>> {
+        let all = self.entropy_mode == EntropyMode::All;
+        let regions = self.regions_fp.is_some();
+        if !all && !regions {
+            let writer: Box<dyn EntropyWriter> = match &self.out_bed {
+                Some(path) => Box::new(WindowsWriter::new_file(
+                    path,
+                    self.header,
+                    self.verbose,
+                    false,
+                )?),
+                None => Box::new(WindowsWriter::new_stdout(
+                    self.header,
+                    self.verbose,
+                )?),
+            };
+            return Ok(vec![writer]);
+        }
+
+        let dir = self.out_bed.as_ref().context(
+            "provide an output directory with --regions or --entropy-mode all",
+        )?;
+        std::fs::create_dir_all(dir).with_context(|| {
+            format!("output must be a directory: {}", dir.display())
+        })?;
+        let paths = encodings
+            .iter()
+            .map(|encoding| {
+                let mut prefix = self
+                    .prefix
+                    .as_ref()
+                    .map(|p| format!("{p}_"))
+                    .unwrap_or_default();
+                if all {
+                    prefix.push_str(encoding.name());
+                    prefix.push('_');
+                }
+                (
+                    dir.join(format!("{prefix}windows.bedgraph")),
+                    regions.then(|| dir.join(format!("{prefix}regions.bed"))),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        // Check the entire set before opening the first output.
+        let create_new = all && !self.force;
+        for (windows, region) in &paths {
+            for path in std::iter::once(windows).chain(region) {
+                if path.is_dir() {
+                    bail!("output path is a directory: {}", path.display())
+                }
+                if create_new && path.try_exists()? {
+                    bail!(
+                        "output already exists: {} (use --force to overwrite)",
+                        path.display()
+                    )
+                }
+            }
+        }
+        paths
+            .into_iter()
+            .map(
+                |(windows, region)| -> anyhow::Result<Box<dyn EntropyWriter>> {
+                    match region {
+                        Some(region) => Ok(Box::new(RegionsWriter::new(
+                            &windows,
+                            &region,
+                            self.header,
+                            self.verbose,
+                            create_new,
+                        )?)),
+                        None => Ok(Box::new(WindowsWriter::new_file(
+                            &windows,
+                            self.header,
+                            self.verbose,
+                            create_new,
+                        )?)),
+                    }
+                },
+            )
+            .collect()
     }
 
     fn get_threshold_caller(
