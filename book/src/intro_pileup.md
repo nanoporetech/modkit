@@ -207,18 +207,150 @@ CG->CH substitution such that no modification call was produced by the basecalle
 ## bedRMod output
 
 > [!IMPORTANT]
-> Changes for v0.6.1
+> Changes for v0.6.5
 
 The bedRMod specification includes multiple header lines which all start with the `#` character.
 Enabling this output can be done by passing `--bedrmod` on the command line, keep in mind that this flag requires `--modified-bases` and `--ref`.
 Although this output specification is intended for direct RNA base modifications, some of the header fields may be generally useful.
-The output table below the header is the same with the exception that column 10 (N<sub>valid_cov</sub>), is substituted with total coverage.
-Total coverage is calculated as N<sub>valid_cov</sub> + N<sub>fail</sub>.
-The `score` column remains the same: N<sub>valid_cov</sub>.
+In addition to the header, the bedRMod output adds several per-position modification score columns to the standard bedMethyl columns, described below.
 
-| column | name           | description                              | type |
-|--------|----------------|------------------------------------------|------|
-| 10     | Total coverage | N<sub>valid_cov</sub> + N<sub>fail</sub> | int  |
+### Output files
+
+bedRMod output cannot be written to stdout.
+The `out_bed` argument is used as a prefix and two files are written:
+
+| file             | contents                                                                                                            |
+|------------------|---------------------------------------------------------------------------------------------------------------------|
+| `<out>.bedrmod`  | Final output: bedRMod header lines, a column-name header line, and the 18 bedMethyl columns plus 6 extra columns.     |
+| `<out>.bed`      | Intermediate output with the 18 bedMethyl columns plus `score_bayesian`, `score_kl`, and `max_pred_qual` (columns 19-21). |
+
+The `.bedrmod` file is the one you will usually want; `score_native`, `kl_frequency_delta`, and `rank` are only in that file because they are computed after all positions have been processed (see [score_native](#score_native) below).
+
+### Header lines
+
+| header line                 | value                                                                                                                                                   | option                      |
+|-----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------|
+| `fileformat`                | always `bedRModv2`                                                                                                                                      |                             |
+| `organism`                  | NCBI taxonomic identifier (default `unknown`)                                                                                                           | `--organism`                |
+| `modification_type`         | e.g. `RNA` (default `RNA`)                                                                                                                              | `--modification-type`       |
+| `modification_names`        | comma-separated `<code>:<MODOMICS name>:<primary base>` for each of the `--modified-bases`                                                              | `--modomics-code`           |
+| `assembly`                  | genome assembly (default `unknown`)                                                                                                                     | `--assembly`                |
+| `annotation_source`         | annotation source (default `unknown`)                                                                                                                   | `--annotation-source`       |
+| `annotation_version`        | annotation version (default `unknown`)                                                                                                                  | `--annotation-version`      |
+| `sequencing_platform`       | sequencing platform (default `ont`)                                                                                                                     | `--sequencing-platform`     |
+| `basecalling`               | defaults to the `basecall_model` and `modbase_models` found in the `DS` field of the BAM `@RG` header line, empty if they cannot be found               | `--basecalling`             |
+| `bioinformatics_workflow`   | defaults to the `modkit` command line                                                                                                                   | `--bioinformatics-workflow` |
+| `experiment`                | experimental protocol information (default empty)                                                                                                       | `--experiment`              |
+| `external_source`           | `Databank:ID` of the data (default empty)                                                                                                               | `--external-source`         |
+
+The MODOMICS names for common RNA modification codes are filled in automatically.
+For other codes, pass `--modomics-code <code> <MODOMICS short name> <primary base>`, for example `--modomics-code a m6A A`.
+`modkit` will exit with an error if a MODOMICS name cannot be found for one of the `--modified-bases`.
+
+### Columns
+
+Columns 1-18 follow the [bedMethyl column descriptions](#bedmethyl-column-descriptions) above with one difference: column 10 is total coverage instead of N<sub>valid_cov</sub>.
+
+| column | name                 | description                                                                                                                | type  |
+|--------|----------------------|----------------------------------------------------------------------------------------------------------------------------|-------|
+| 5      | score                | unchanged, equal to N<sub>valid_cov</sub>                                                                                  | int   |
+| 10     | coverage             | total coverage, N<sub>valid_cov</sub> + N<sub>fail</sub>                                                                   | int   |
+| 11     | percent_modified     | unchanged, (N<sub>mod</sub> / N<sub>valid_cov</sub>) * 100                                                                 | float |
+| 19     | score_bayesian       | Bayesian estimate of the probability that the modification is present at this position, scaled to 0-1000                   | float |
+| 20     | score_kl             | modification confidence score based on the information content (KL-divergence) of the per-read calls, scaled to 0-1000     | float |
+| 21     | score_native         | equally weighted combination of scaled coverage, fraction modified, and `rank`, between 0 and 1                            | float |
+| 22     | kl_frequency_delta   | (`score_kl` / 1000 - N<sub>mod</sub> / N<sub>valid_cov</sub>) * 100                                                        | float |
+| 23     | max_pred_qual        | largest probability (as a 0-255 quality value) for this modification code among the reads at this position                | int   |
+| 24     | rank                 | `max_pred_qual` binned into 16 levels, 0-15                                                                                | int   |
+
+### Score details
+
+The extra columns are calculated from the base modification probabilities of all reads with a modification call at the position, **including calls that fail the pass threshold** (N<sub>fail</sub>).
+So these scores do not change when you change `--filter-threshold` or `--mod-threshold`; only the count columns do.
+Reads with a deletion, a different base, or no modification call do not contribute.
+Probabilities are stored in the modBAM as integer qualities _q_ in 0-255 and are converted to probabilities as _p_ = (_q_ + 0.5) / 256.
+When a read has no explicit probability for a modification code (for example, a residue skipped in an MM tag using the implicit `.` mode), it contributes a probability of 0 for that code.
+
+#### score_bayesian
+
+This score estimates the probability that at least one read at the position carries the modification.
+It is calculated separately for each modification code at each position:
+
+1. Collect the probability _p_ of the modification code from each of the _N_ reads.
+2. Find the probability at the `--bayes-percentile` quantile of these values (default 0.9).
+   Reads at or above this threshold form the "modified" group, and reads below it form the "unmodified" group.
+3. Calculate a prior "quality" score from the mean and population standard deviation of each group:
+   _p_<sub>score</sub> = 0.6 &middot; mean<sub>mod</sub> + 0.2 &middot; (1 - sd<sub>mod</sub>) + 0.2 &middot; (1 - sd<sub>unmod</sub>).
+   If the modified group is empty, sd<sub>mod</sub> is taken as 1. If the unmodified group is empty, sd<sub>unmod</sub> is taken as 0.
+4. Build a Beta-style prior from an effective coverage _n_ = max(_N_, 5):
+   &alpha; = max(1, log<sub>10</sub>(_n_ + 1) &middot; _p_<sub>score</sub>), &beta; = _n_ / _p_<sub>score</sub>.
+5. Shrink each read's probability toward the prior: _p&#771;_ = (&alpha; + _p_) / (&alpha; + &beta; + 1).
+6. The score is the probability that at least one read is modified:
+   `score_bayesian` = 1000 &middot; (1 - &prod;<sub>reads</sub> (1 - _p&#771;_)).
+
+Positions with low coverage, low-confidence calls, or widely varying calls are therefore shrunk toward lower scores.
+
+#### score_kl
+
+This score uses how informative (confident) each read's call is.
+For each read at the position, with _K_ modification codes for the primary base (so _K_ + 1 classes including canonical):
+
+1. Calculate the KL-divergence (in bits) of the read's probability distribution over the _K_ + 1 classes from a uniform distribution, &sum;<sub>k</sub> _p_<sub>k</sub> log<sub>2</sub>(_p_<sub>k</sub> &middot; (_K_ + 1)).
+   Add this to the total evidence and to the evidence of the read's most likely (argmax) class.
+2. Add log<sub>10</sub>(1 - _p_<sub>argmax</sub>) to a running sum for the argmax class.
+
+Then, for each class _k_, with _E_<sub>k</sub> the evidence for the class, _E_ the total evidence, _L_<sub>k</sub> the sum of log<sub>10</sub>(1 - _p_<sub>argmax</sub>), and _N_<sub>reads</sub> the number of reads at the position:
+
+&emsp; _x_<sub>k</sub> = (_L_<sub>k</sub> / _N_<sub>reads</sub>) &middot; (1 + 10<sup>2(_E_<sub>k</sub> / _E_ - 1)</sup>)
+
+&emsp; `score_kl` = 1000 &middot; (1 - 10<sup>_x_<sub>k</sub></sup>), clamped to the range 0-1000.
+
+The score is high when many reads confidently call the modification, and when those reads carry most of the evidence at the position.
+
+#### kl_frequency_delta
+
+The difference, in percentage points, between `score_kl` (as a fraction) and the fraction of valid calls that are modified (`percent_modified` / 100).
+Positive values mean the KL score is higher than the observed modification frequency.
+
+#### max_pred_qual and rank
+
+`max_pred_qual` is the largest modification probability quality (0-255) for this modification code among the reads at the position.
+`rank` bins this value:
+
+| max_pred_qual | rank |   | max_pred_qual | rank |
+|---------------|------|---|---------------|------|
+| < 217         | 0    |   | 231-232       | 7    |
+| 217           | 1    |   | 233-235       | 8    |
+| 218-220       | 2    |   | 236-238       | 9    |
+| 221-222       | 3    |   | 239-240       | 10   |
+| 223-225       | 4    |   | 241-243       | 11   |
+| 226-227       | 5    |   | 244-245       | 12   |
+| 228-230       | 6    |   | 246-248       | 13   |
+|               |      |   | 249-250       | 14   |
+|               |      |   | > 250         | 15   |
+
+#### score_native
+
+An equally weighted combination of coverage, modification frequency, and rank:
+
+&emsp; `score_native` = &frac13; &middot; cov<sub>s</sub> + &frac13; &middot; _f_ + &frac13; &middot; rank<sub>s</sub>
+
+where:
+* cov<sub>s</sub> is log<sub>2</sub>(coverage + 1), with coverage from column 10, min-max scaled
+* _f_ is `percent_modified` / 100
+* rank<sub>s</sub> is `rank`, min-max scaled
+
+The minimum and maximum for scaling are taken over all records **for the same modification code** in the output, so `score_native` is relative to the other positions in the same run.
+Each term is clamped to 0-1.
+
+### bedRMod options
+
+| option                 | default | description                                                                                                         |
+|------------------------|---------|---------------------------------------------------------------------------------------------------------------------|
+| `--bayes-percentile`   | 0.9     | quantile of the per-read probabilities used to split reads into "modified" and "unmodified" groups for `score_bayesian` |
+
+The remaining bedRMod options set header values, see [Header lines](#header-lines) above.
+The `--bedrmod` flag cannot be combined with `--with-header`, `--combine-strands`, `--combine-mods`, or `--phased`.
 
 More details about bedRMod can be found [here](https://dieterich-lab.github.io/euf-specs/bedRModv2.pdf).
 
